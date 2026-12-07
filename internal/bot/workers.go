@@ -92,6 +92,18 @@ func GetNextWorker() *Worker {
 	return worker
 }
 
+func GetAllClients() []*gotgproto.Client {
+	Workers.mut.Lock()
+	defer Workers.mut.Unlock()
+	clients := make([]*gotgproto.Client, 0, len(Workers.Bots))
+	for _, w := range Workers.Bots {
+		if w != nil && w.Client != nil {
+			clients = append(clients, w.Client)
+		}
+	}
+	return clients
+}
+
 func StartWorkers(log *zap.Logger) (*BotWorkers, error) {
 	Workers.Init(log)
 
