@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +45,8 @@ type StreamPipe struct {
 	// tg connections
 	clients     []*gotgproto.Client
 	locations   []tg.InputFileLocationClass
+	locMu       sync.RWMutex
+	refreshLoc  func(ctx context.Context, client *gotgproto.Client) (tg.InputFileLocationClass, error)
 	startClient int
 
 	// range stuff
@@ -69,6 +72,7 @@ func NewStreamPipe(
 	ctx context.Context,
 	clients []*gotgproto.Client,
 	locations []tg.InputFileLocationClass,
+	refreshLoc func(ctx context.Context, client *gotgproto.Client) (tg.InputFileLocationClass, error),
 	start, end int64,
 	log *zap.Logger,
 ) (io.ReadCloser, error) {
@@ -93,6 +97,7 @@ func NewStreamPipe(
 		log:         log.Named("StreamPipe"),
 		clients:     clients,
 		locations:   locations,
+		refreshLoc:  refreshLoc,
 		startClient: startClient,
 		start:       start,
 		end:         end,
@@ -267,7 +272,10 @@ func (p *StreamPipe) downloadBlockWithRetry(blockNum int, offset int64) ([]byte,
 
 		clientIdx := (p.startClient + blockNum + attempt) % len(p.clients)
 		client := p.clients[clientIdx]
+
+		p.locMu.RLock()
 		location := p.locations[clientIdx]
+		p.locMu.RUnlock()
 
 		ctx, cancel := context.WithTimeout(p.ctx, time.Duration(config.ValueOf.StreamTimeoutSec)*time.Second)
 		data, err := utils.TimeFuncWithResult(p.log, "downloadBlock", func() ([]byte, error) {
@@ -280,6 +288,18 @@ func (p *StreamPipe) downloadBlockWithRetry(blockNum int, offset int64) ([]byte,
 		}
 
 		lastErr = err
+
+		// if file reference expired, refresh this worker's location immediately
+		if strings.Contains(err.Error(), "FILE_REFERENCE_EXPIRED") && p.refreshLoc != nil && p.ctx.Err() == nil {
+			rCtx, rCancel := context.WithTimeout(p.ctx, 10*time.Second)
+			newLoc, rErr := p.refreshLoc(rCtx, client)
+			rCancel()
+			if rErr == nil && newLoc != nil {
+				p.locMu.Lock()
+				p.locations[clientIdx] = newLoc
+				p.locMu.Unlock()
+			}
+		}
 
 		// don't retry on context cancellation
 		if p.ctx.Err() != nil {
