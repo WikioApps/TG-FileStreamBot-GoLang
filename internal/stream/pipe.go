@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/celestix/gotgproto"
 	"github.com/gotd/td/tg"
 	"go.uber.org/zap"
 )
+
+var streamCounter atomic.Uint64
 
 // calculateBlockSize func determines optimal block size based on the range requested.
 // Smaller ranges use smaller blocks to reduce wasted bandwidth during seeks.
@@ -38,9 +41,10 @@ type StreamPipe struct {
 	cancel context.CancelFunc
 	log    *zap.Logger
 
-	// tg connection
-	client   *gotgproto.Client
-	location tg.InputFileLocationClass
+	// tg connections
+	clients     []*gotgproto.Client
+	startClient int
+	location    tg.InputFileLocationClass
 
 	// range stuff
 	start      int64
@@ -63,11 +67,15 @@ type StreamPipe struct {
 // class function which creates a StreamPipe with default configuration.
 func NewStreamPipe(
 	ctx context.Context,
-	client *gotgproto.Client,
+	clients []*gotgproto.Client,
 	location tg.InputFileLocationClass,
 	start, end int64,
 	log *zap.Logger,
 ) (io.ReadCloser, error) {
+
+	if len(clients) == 0 {
+		return nil, fmt.Errorf("no telegram clients available")
+	}
 
 	if start > end {
 		return nil, fmt.Errorf("invalid range: start (%d) > end (%d)", start, end)
@@ -77,18 +85,20 @@ func NewStreamPipe(
 
 	totalBytes := end - start + 1
 	blockSize := calculateBlockSize(start, end)
+	startClient := int(streamCounter.Add(1) % uint64(len(clients)))
 
 	p := &StreamPipe{
-		ctx:        ctx,
-		cancel:     cancel,
-		log:        log.Named("StreamPipe"),
-		client:     client,
-		location:   location,
-		start:      start,
-		end:        end,
-		blockSize:  blockSize,
-		totalBytes: totalBytes,
-		blockQueue: make(chan []byte, config.ValueOf.StreamBufferCount),
+		ctx:         ctx,
+		cancel:      cancel,
+		log:         log.Named("StreamPipe"),
+		clients:     clients,
+		startClient: startClient,
+		location:    location,
+		start:       start,
+		end:         end,
+		blockSize:   blockSize,
+		totalBytes:  totalBytes,
+		blockQueue:  make(chan []byte, config.ValueOf.StreamBufferCount),
 	}
 
 	// start prefetching in background
@@ -175,7 +185,7 @@ func (p *StreamPipe) prefetch() {
 				blockNum := currentBlock + idx
 				blockOffset := offset + int64(idx)*p.blockSize
 
-				data, err := p.downloadBlockWithRetry(blockOffset)
+				data, err := p.downloadBlockWithRetry(blockNum, blockOffset)
 				dataLen := int64(len(data))
 
 				if err != nil {
@@ -241,8 +251,8 @@ func (p *StreamPipe) prefetch() {
 	}
 }
 
-// downloadBlockWithRetry fetches a block with exponential backoff retry.
-func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
+// downloadBlockWithRetry fetches a block with exponential backoff retry across available clients.
+func (p *StreamPipe) downloadBlockWithRetry(blockNum int, offset int64) ([]byte, error) {
 	var lastErr error
 
 	// TODO: make configurable later
@@ -255,9 +265,12 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 			return nil, p.ctx.Err()
 		}
 
+		clientIdx := (p.startClient + blockNum + attempt) % len(p.clients)
+		client := p.clients[clientIdx]
+
 		ctx, cancel := context.WithTimeout(p.ctx, time.Duration(config.ValueOf.StreamTimeoutSec)*time.Second)
 		data, err := utils.TimeFuncWithResult(p.log, "downloadBlock", func() ([]byte, error) {
-			return p.downloadBlock(ctx, offset)
+			return p.downloadBlock(ctx, client, offset)
 		})
 		cancel()
 
@@ -289,9 +302,9 @@ func (p *StreamPipe) downloadBlockWithRetry(offset int64) ([]byte, error) {
 }
 
 // downloadBlock fetches a single block from Telegram.
-func (p *StreamPipe) downloadBlock(ctx context.Context, offset int64) ([]byte, error) {
+func (p *StreamPipe) downloadBlock(ctx context.Context, client *gotgproto.Client, offset int64) ([]byte, error) {
 	p.log.Sugar().Debugf("Downloading block at offset %d (block size: %d)", offset, p.blockSize)
-	res, err := p.client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
+	res, err := client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
 		Offset:   offset,
 		Limit:    int(p.blockSize),
 		Location: p.location,
