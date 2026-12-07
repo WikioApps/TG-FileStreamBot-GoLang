@@ -2,7 +2,6 @@ package utils
 
 import (
 	"EverythingSuckz/fsb/config"
-	"EverythingSuckz/fsb/internal/cache"
 	"EverythingSuckz/fsb/internal/types"
 	"context"
 	"errors"
@@ -115,28 +114,13 @@ func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 }
 
 func FileFromMessage(ctx context.Context, client *gotgproto.Client, messageID int) (*types.File, error) {
-	key := fmt.Sprintf("file:%d:%d", messageID, client.Self.ID)
 	log := Logger.Named("GetMessageMedia")
-	var cachedMedia types.File
-	err := cache.GetCache().Get(key, &cachedMedia)
-	if err == nil {
-		log.Debug("Using cached media message properties", zap.Int("messageID", messageID), zap.Int64("clientID", client.Self.ID))
-		return &cachedMedia, nil
-	}
-	log.Debug("Fetching file properties from message ID", zap.Int("messageID", messageID), zap.Int64("clientID", client.Self.ID))
+	log.Debug("Fetching fresh file properties from message ID", zap.Int("messageID", messageID), zap.Int64("clientID", client.Self.ID))
 	message, err := GetTGMessage(ctx, client, messageID)
 	if err != nil {
 		return nil, err
 	}
 	file, err := FileFromMedia(message.Media)
-	if err != nil {
-		return nil, err
-	}
-	err = cache.GetCache().Set(
-		key,
-		file,
-		3600,
-	)
 	if err != nil {
 		return nil, err
 	}
