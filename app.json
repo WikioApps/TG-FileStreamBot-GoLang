@@ -1,58 +1,80 @@
 {
-    "name": "TG FileStreamBot",
-    "description": "Stream Telegram files to web",
-    "keywords": [
-        "telegram",
-        "web",
-        "go",
-        "golang",
-        "file-streaming",
-        "file-to-link",
-        "TG-FileStreamBot"
-    ],
-    "repository": "https://github.com/EverythingSuckz/TG-FileStreamBot",
-    "logo": "https://telegra.ph/file/a8bb3f6b334ad1200ddb4.png",
-    "env": {
-        "API_ID": {
-            "description": "Get this value from https://my.telegram.org"
-        },
-        "API_HASH": {
-            "description": "Get this value from https://my.telegram.org"
-        },
-        "BOT_TOKEN": {
-            "description": "Get this value from @BotFather"
-        },
-        "ALLOWED_USERS": {
-            "description": "Numeric Telegram user ID allowed to generate links. Use a comma-separated list for multiple admins."
-        },
-        "LOG_CHANNEL": {
-            "description": "channel ID for the log channel where the bot will forward media messages and store these files"
-        },
-        "HOST": {
-            "description": "A Fully Qualified Domain Name or Heroku App URL. (eg. https://example.herokuapp.com). Update it After Deploying the Bot",
-            "required": false
-        },
-        "HASH_LENGTH": {
-            "description": "Custom hash length for generated URLs. The hash length must be greater than 5 and less than or equal to 32. Default to 6",
-            "value": "6",
-            "required": false
-        },
-        "USE_SESSION_FILE": {
-            "description": "Keep bot sessions under the temporary directory. Defaults to true.",
-            "required": false
-        },
-        "USER_SESSION": {
-            "description": "A pyrogram session string for a user bot. Used for auto adding the bots to LOG_CHANNEL. Default to null",
-            "required": false
-        }
+  "name": "Telegram File Stream",
+  "description": "Admin-only Telegram file links with streaming, downloads and a private control menu.",
+  "keywords": [
+    "telegram",
+    "web",
+    "go",
+    "golang",
+    "file-streaming",
+    "file-to-link",
+    "TG-FileStreamBot"
+  ],
+  "repository": "https://github.com/WikioApps/TG-FileStreamBot-GoLang",
+  "env": {
+    "API_ID": {
+      "description": "Get this value from https://my.telegram.org"
     },
-    "buildpacks": [{
-        "url": "heroku/go"
-      }],
-    "formation": {
-        "web": {
-            "quantity": 1,
-            "size": "Eco"
-        }
+    "API_HASH": {
+      "description": "Get this value from https://my.telegram.org"
+    },
+    "BOT_TOKEN": {
+      "description": "Get this value from @BotFather"
+    },
+    "ALLOWED_USERS": {
+      "description": "Numeric Telegram user ID allowed to generate links. Use a comma-separated list for multiple admins."
+    },
+    "LOG_CHANNEL": {
+      "description": "Numeric ID of the Telegram storage channel, for example -1001234567890."
+    },
+    "HOST": {
+      "description": "Public HTTPS URL of this app or your custom domain. Set it after deployment if the hostname is assigned at creation.",
+      "required": false
+    },
+    "HASH_LENGTH": {
+      "description": "Hash length from 5 to 32. Keep the current value when upgrading to preserve existing links.",
+      "value": "6",
+      "required": false
+    },
+    "USE_SESSION_FILE": {
+      "description": "Keep bot sessions under the temporary directory. Defaults to true.",
+      "required": false
+    },
+    "USER_SESSION": {
+      "description": "A pyrogram session string for a user bot. Used for auto adding the bots to LOG_CHANNEL. Default to null",
+      "required": false
+    },
+    "MULTI_TOKEN1": {
+      "description": "Optional token for streaming helper 1. Add this bot to the log channel.",
+      "required": false
+    },
+    "MULTI_TOKEN2": {
+      "description": "Optional token for streaming helper 2. Add this bot to the log channel.",
+      "required": false
+    },
+    "MULTI_TOKEN3": {
+      "description": "Optional token for streaming helper 3. Add this bot to the log channel.",
+      "required": false
+    },
+    "GOMEMLIMIT": {
+      "description": "Go runtime memory target.",
+      "value": "90MiB"
+    },
+    "GOGC": {
+      "description": "Go garbage collection target.",
+      "value": "50"
     }
+  },
+  "buildpacks": [
+    {
+      "url": "heroku/go"
+    }
+  ],
+  "formation": {
+    "web": {
+      "quantity": 1,
+      "size": "Eco"
+    }
+  },
+  "stack": "heroku-24"
 }

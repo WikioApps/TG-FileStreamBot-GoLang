@@ -1,14 +1,15 @@
 package main
 
 import (
-	"EverythingSuckz/fsb/config"
 	"fmt"
 	"os"
+	"runtime/debug"
 
+	"EverythingSuckz/fsb/config"
 	"github.com/spf13/cobra"
 )
 
-const versionString = "3.2.0"
+const versionString = "3.3.0"
 
 var rootCmd = &cobra.Command{
 	Use:               "fsb [command]",
@@ -30,6 +31,13 @@ func init() {
 }
 
 func main() {
+	// Buildpack and bare-binary launches get the same defaults as Docker.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(90 << 20)
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Println(err)
 		os.Exit(1)

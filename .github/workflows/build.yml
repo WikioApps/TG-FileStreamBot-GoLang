@@ -35,6 +35,28 @@ jobs:
               echo "Peak container memory: $peak bytes"
               test "$peak" -lt $((120 * 1024 * 1024))'
 
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+      - name: Check the provider manifests and VPS installer
+        run: |
+          python3 -m json.tool app.json >/dev/null
+          bash -n install.sh
+          cp fsb.sample.env fsb.env
+          docker compose --env-file fsb.env config --quiet
+      - name: Exercise the Heroku and native Go entry points
+        run: |
+          GOBIN="$RUNNER_TEMP/native/bin" CGO_ENABLED=0 go install ./cmd/fsb
+          (cd "$RUNNER_TEMP/native" && bin/fsb --version && bin/fsb run --help)
+      - name: Build and run the portable source image
+        run: |
+          docker build -f Dockerfile.source -t fsb:source .
+          docker run --rm --read-only --tmpfs /tmp --memory=128m fsb:source /usr/local/bin/fsb --version
+
   release:
     needs: verify
     if: github.ref == 'refs/heads/main'

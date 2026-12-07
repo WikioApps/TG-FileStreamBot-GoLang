@@ -1,5 +1,7 @@
 module EverythingSuckz/fsb
 
+// +heroku install ./cmd/fsb
+
 go 1.25.0
 
 require (

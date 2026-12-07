@@ -5,12 +5,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 	"github.com/kelseyhightower/envconfig"
@@ -168,13 +170,18 @@ func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) {
 	if err != nil {
 		log.Fatal("Error while parsing env variables", zap.Error(err))
 	}
+	var errHost error
+	c.Host, errHost = publicOrigin(c.Host, os.Getenv)
+	if errHost != nil {
+		log.Fatal("Set HOST to a public HTTP or HTTPS origin", zap.Error(errHost))
+	}
 	if c.Host == "" {
 		ip, err := getIP(c.UsePublicIP)
 		ipBlocked := err != nil
 		if ipBlocked {
 			log.Error("Error while getting IP", zap.Error(err))
 		}
-		c.Host = "http://" + ip + ":" + strconv.Itoa(c.Port)
+		c.Host = "http://" + net.JoinHostPort(ip, strconv.Itoa(c.Port))
 		if c.UsePublicIP {
 			if ipBlocked {
 				log.Sugar().Warn("Can't get public IP, using local IP")
@@ -196,10 +203,38 @@ func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) {
 	}
 }
 
+// Explicit HOST takes precedence over the provider's assigned public domain.
+func publicOrigin(explicit string, env func(string) string) (string, error) {
+	value := strings.TrimSpace(explicit)
+	for _, key := range []string{"RENDER_EXTERNAL_URL", "KOYEB_PUBLIC_DOMAIN", "RAILWAY_PUBLIC_DOMAIN", "HEROKU_APP_DEFAULT_DOMAIN_NAME"} {
+		if value != "" {
+			break
+		}
+		value = strings.TrimSpace(env(key))
+	}
+	if value == "" {
+		return "", nil
+	}
+	if !strings.Contains(value, "://") {
+		value = "https://" + value
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.ForceQuery || u.RawQuery != "" || strings.Contains(value, "#") {
+		return "", errors.New("invalid public URL")
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
 func Load(log *zap.Logger, cmd *cobra.Command) {
 	log = log.Named("Config")
 	defer log.Info("Loaded config")
 	ValueOf.setupEnvVars(log, cmd)
+	if ValueOf.Port < 1 || ValueOf.Port > 65535 {
+		log.Fatal("PORT must be between 1 and 65535")
+	}
+	if ValueOf.ApiID <= 0 || strings.TrimSpace(ValueOf.ApiHash) == "" || strings.TrimSpace(ValueOf.BotToken) == "" || ValueOf.LogChannelID == 0 {
+		log.Fatal("Set API_ID, API_HASH, BOT_TOKEN and LOG_CHANNEL before starting the service")
+	}
 	if len(ValueOf.AllowedUsers) == 0 {
 		log.Fatal("Set ALLOWED_USERS to your numeric Telegram user ID")
 	}
@@ -274,26 +309,19 @@ func getInternalIP() (string, error) {
 }
 
 func GetPublicIP() (string, error) {
-	resp, err := http.Get("https://api.ipify.org?format=text")
+	client := http.Client{Timeout: 4 * time.Second}
+	resp, err := client.Get("https://api.ipify.org?format=text")
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	ip, err := io.ReadAll(resp.Body)
+	ip, err := io.ReadAll(io.LimitReader(resp.Body, 64))
 	if err != nil {
 		return "", err
 	}
-	if !checkIfIpAccessible(string(ip)) {
-		return string(ip), errors.New("PORT is blocked by firewall")
+	address := strings.TrimSpace(string(ip))
+	if resp.StatusCode != http.StatusOK || net.ParseIP(address) == nil {
+		return "", errors.New("public IP lookup did not return an IP address")
 	}
-	return string(ip), nil
-}
-
-func checkIfIpAccessible(ip string) bool {
-	conn, err := net.Dial("tcp", ip+":80")
-	if err != nil {
-		return false
-	}
-	defer conn.Close()
-	return true
+	return address, nil
 }

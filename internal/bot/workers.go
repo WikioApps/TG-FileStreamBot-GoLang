@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"sync"
 
 	"EverythingSuckz/fsb/config"
@@ -8,12 +9,12 @@ import (
 	"go.uber.org/zap"
 )
 
-// Published once during startup, before the HTTP server accepts requests.
+// Published once during startup, before the HTTP server admits media requests.
 var clients []*StreamClient
 
 func GetAllClients() []*StreamClient { return clients }
 
-func StartWorkers(log *zap.Logger, main *gotgproto.Client) {
+func StartWorkers(ctx context.Context, log *zap.Logger, main *gotgproto.Client) {
 	log = log.Named("Workers")
 	tokens := config.ValueOf.MultiTokens
 	helpers := make([]*gotgproto.Client, len(tokens))
@@ -32,7 +33,7 @@ func StartWorkers(log *zap.Logger, main *gotgproto.Client) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			client, err := startBot(token, true)
+			client, err := startBot(ctx, token, true)
 			if err != nil {
 				log.Error("Failed to start helper", zap.Int64("botID", id), zap.Error(err))
 				return

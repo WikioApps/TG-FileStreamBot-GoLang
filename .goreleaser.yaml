@@ -26,7 +26,7 @@ builds:
 
 dockers_v2:
   - images:
-      - "ghcr.io/everythingsuckz/fsb"
+      - "ghcr.io/wikioapps/tg-filestreambot-golang"
     ids:
       - fsb
     
@@ -84,6 +84,6 @@ changelog:
 
 release:
   github:
-    owner: EverythingSuckz
-    name: TG-FileStreamBot
+    owner: WikioApps
+    name: TG-FileStreamBot-GoLang
   prerelease: auto

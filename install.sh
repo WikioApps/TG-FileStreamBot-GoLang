@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # TG-FileStreamBot Installer for macOS and Linux
-# Usage: curl -sL https://filestream.bot/install | bash
+# Usage: curl -sL https://raw.githubusercontent.com/WikioApps/TG-FileStreamBot-GoLang/main/install.sh | bash
 
 # --------------- COLORS & STYLING ---------------
 BOLD='\033[1m'
@@ -15,12 +15,12 @@ ERROR='\033[38;2;230;57;70m'        # coral-mid
 MUTED='\033[38;2;90;100;128m'       # text-muted
 NC='\033[0m' # No Color
 
-REPO="EverythingSuckz/TG-FileStreamBot"
+REPO="WikioApps/TG-FileStreamBot-GoLang"
 GUM_VERSION="0.13.0"
-TMPFILES=()
+INSTALL_TMP="$(mktemp -d)"
 HAS_TTY="false"
 
-if [[ -r /dev/tty ]]; then
+if ( : </dev/tty ) 2>/dev/null; then
     HAS_TTY="true"
 fi
 
@@ -73,17 +73,12 @@ gum_input() {
 
 # --------------- TEMP RUNTIME ---------------
 cleanup() {
-    for f in "${TMPFILES[@]:-}"; do
-        rm -rf "$f" 2>/dev/null || true
-    done
+    rm -rf -- "$INSTALL_TMP"
 }
 trap cleanup EXIT
 
 mktempdir() {
-    local d
-    d="$(mktemp -d)"
-    TMPFILES+=("$d")
-    echo "$d"
+    mktemp -d "$INSTALL_TMP/step.XXXXXXXX"
 }
 
 # --------------- LOGGING UI ---------------
@@ -190,6 +185,10 @@ detect_system() {
 # --------------- API LOGIC ---------------
 get_latest_version() {
     local include_prerelease="$1"
+    if [[ "$OS" == "linux" && "$include_prerelease" != "yes" ]]; then
+        echo latest
+        return
+    fi
     local api_resp
     api_resp="$(mktempdir)/api.json"
     
@@ -199,19 +198,19 @@ get_latest_version() {
     # We parse manually using robust grep/sed combos since jq might not be installed
     local latest_tag=""
     if [[ "$include_prerelease" == "yes" ]]; then
-        latest_tag=$(grep -m 1 '"tag_name":' "$api_resp" | sed -E 's/.*"([^"]+)".*/\1/')
+        latest_tag=$(awk -F'"' '/"tag_name":/ && $4 ~ /^v[0-9]/ {print $4; exit}' "$api_resp")
     else
         # Find first non-prerelease
         # This basic parsing finds the first release block where "prerelease": false
         # We use awk to grab the tag_name of the first object where prerelease is false
         latest_tag=$(awk '
             /"tag_name":/ { tag=$2; gsub(/["|,]/, "", tag) }
-            /"prerelease": false/ { print tag; exit }
+            /"prerelease": false/ && tag ~ /^v[0-9]/ { print tag; exit }
         ' "$api_resp")
     fi
 
     if [[ -z "$latest_tag" || "$latest_tag" == "null" ]]; then
-        ui_error "Could not determine latest version from GitHub API."
+        ui_error "No versioned release found. For this platform, build the checkout with go build -o fsb ./cmd/fsb."
         exit 1
     fi
     echo "$latest_tag"
@@ -225,7 +224,7 @@ main() {
     echo ""
 
     detect_system
-    bootstrap_gum || true
+    if [[ "$HAS_TTY" == "true" ]]; then bootstrap_gum || true; fi
 
     # Existing Detection
     local EXISTING_FSB=""
@@ -275,7 +274,7 @@ main() {
                 esac
             fi
         else
-            ui_info "New version available: ${BOLD}$latest_stable${NC}"
+            ui_info "Install from release: ${BOLD}$latest_stable${NC}"
             if can_use_tui; then
                 ACTION=$(gum_choose "Update to latest stable ($latest_stable)" "Update to Pre-release" "Uninstall" "Cancel")
             else
@@ -489,6 +488,12 @@ main() {
     CHECKSUM_URL="https://github.com/${REPO}/releases/download/${TARGET_VER}/TG-FileStreamBot-${TARGET_VER}-checksums.txt"
     SIG_URL="${CHECKSUM_URL}.sig"
 
+    if [[ "$TARGET_VER" == "latest" && "$OS" == "linux" ]]; then
+        ASSET_NAME="fsb-linux-$ARCH"
+        ASSET_URL="https://github.com/$REPO/releases/download/latest/$ASSET_NAME"
+        CHECKSUM_URL="https://github.com/$REPO/releases/download/latest/fsb-checksums.txt"
+    fi
+
     echo ""
     ui_info "Target Version    : ${BOLD}${TARGET_VER}${NC}"
     ui_info "OS / Arch         : ${BOLD}${OS} / ${ARCH}${NC}"
@@ -534,17 +539,22 @@ main() {
     ui_info "Verifying SHA256 checksum..."
     pushd "$dl_dir" >/dev/null
     local checksum_matched=false
+    local expected
+    expected=$(awk -v asset="$ASSET_NAME" '$2 == asset { print $1; exit }' checksums.txt)
+    if [[ ! "$expected" =~ ^[[:xdigit:]]{64}$ ]]; then
+        ui_error "The release has no SHA256 checksum for $ASSET_NAME."
+        exit 1
+    fi
     if command -v sha256sum &> /dev/null; then
-        if grep "$ASSET_NAME" checksums.txt | sha256sum -c - >/dev/null 2>&1; then
+        if printf '%s  %s\n' "$expected" "$ASSET_NAME" | sha256sum -c - >/dev/null 2>&1; then
             checksum_matched=true
         fi
     elif command -v shasum &> /dev/null; then
-        if grep "$ASSET_NAME" checksums.txt | shasum -a 256 -c - >/dev/null 2>&1; then
+        if printf '%s  %s\n' "$expected" "$ASSET_NAME" | shasum -a 256 -c - >/dev/null 2>&1; then
             checksum_matched=true
         fi
     else
-        ui_warn "No sha256sum or shasum found; skipping checksum verification."
-        checksum_matched=true
+        ui_error "Install sha256sum or shasum to verify the binary."
     fi
     popd >/dev/null
 
@@ -554,59 +564,64 @@ main() {
     fi
     ui_success "Checksum matched."
 
-    # Verify Signature if tools exist
-    ui_info "Downloading signature..."
-    download_file "$SIG_URL" "$dl_dir/checksums.txt.sig"
-
-    ui_info "Verifying signature..."
-    pushd "$dl_dir" >/dev/null
-    local sig_verified=false
-
-    if command -v gpg &> /dev/null; then
-        ui_info "gpg detected. Fetching developer's public key..."
-        download_file "https://github.com/EverythingSuckz.gpg" "dev_key.asc"
-        
-        # Create a temporary keyring to avoid polluting the user's keychain
-        local keyring="--no-default-keyring --keyring ./temp_keyring.gpg"
-        gpg $keyring --import dev_key.asc >/dev/null 2>&1
-        
-        if gpg $keyring --verify checksums.txt.sig checksums.txt >/dev/null 2>&1; then
-           sig_verified=true
-           ui_success "Signature verified successfully."
-        else
-           ui_warn "Signature verification failed. The release might be compromised."
-           sig_verified=false
-        fi
+    local bin_file
+    if [[ "$TARGET_VER" == "latest" && "$OS" == "linux" ]]; then
+        bin_file="$dl_dir/$ASSET_NAME"
     else
-        ui_warn "No gpg executable found; skipping signature validation."
-        sig_verified=true
-    fi
-    popd >/dev/null
+        # Verify Signature if tools exist
+        ui_info "Downloading signature..."
+        download_file "$SIG_URL" "$dl_dir/checksums.txt.sig"
 
-    if [[ "$sig_verified" != "true" ]]; then
-        ui_error "Signature verification failed!"
-        exit 1
-    fi
+        ui_info "Verifying signature..."
+        pushd "$dl_dir" >/dev/null
+        local sig_verified=false
 
-    ui_info "Extracting binary..."
-    if [[ "$ASSET_NAME" == *.zip ]]; then
-        if ! command -v unzip &> /dev/null; then
-            ui_error "unzip is required to extract Windows binaries."
+        if command -v gpg &> /dev/null; then
+            ui_info "gpg detected. Fetching developer's public key..."
+            download_file "${FSB_SIGNING_KEY_URL:-https://github.com/WikioApps.gpg}" "dev_key.asc"
+
+            # Create a temporary keyring to avoid polluting the user's keychain
+            local keyring="--no-default-keyring --keyring ./temp_keyring.gpg"
+            gpg $keyring --import dev_key.asc >/dev/null 2>&1
+
+            if gpg $keyring --verify checksums.txt.sig checksums.txt >/dev/null 2>&1; then
+               sig_verified=true
+               ui_success "Signature verified successfully."
+            else
+               ui_warn "Signature verification failed. The release might be compromised."
+               sig_verified=false
+            fi
+        else
+            ui_warn "No gpg executable found; skipping signature validation."
+            sig_verified=true
+        fi
+        popd >/dev/null
+
+        if [[ "$sig_verified" != "true" ]]; then
+            ui_error "Signature verification failed!"
             exit 1
         fi
-        unzip -q "$dl_dir/$ASSET_NAME" -d "$dl_dir"
-    else
-        tar -xzf "$dl_dir/$ASSET_NAME" -C "$dl_dir"
-    fi
-    
-    # The tarball contains the binary, possibly named `fsb` or inside a folder. 
-    # Usually it extracts right out as `fsb`.
-    local bin_file
-    bin_file="$(find "$dl_dir" -type f \( -name "fsb" -o -name "TG-FileStreamBot" \) | head -n1)"
 
-    if [[ -z "$bin_file" ]]; then
-        ui_error "Could not find the executable inside the extracted archive."
-        exit 1
+        ui_info "Extracting binary..."
+        if [[ "$ASSET_NAME" == *.zip ]]; then
+            if ! command -v unzip &> /dev/null; then
+                ui_error "unzip is required to extract Windows binaries."
+                exit 1
+            fi
+            unzip -q "$dl_dir/$ASSET_NAME" -d "$dl_dir"
+        else
+            tar -xzf "$dl_dir/$ASSET_NAME" -C "$dl_dir"
+        fi
+
+        # The tarball contains the binary, possibly named `fsb` or inside a folder.
+        # Usually it extracts right out as `fsb`.
+        bin_file="$(find "$dl_dir" -type f \( -name "fsb" -o -name "TG-FileStreamBot" \) | head -n1)"
+
+        if [[ -z "$bin_file" ]]; then
+            ui_error "Could not find the executable inside the extracted archive."
+            exit 1
+        fi
+
     fi
 
     chmod +x "$bin_file"
@@ -665,7 +680,7 @@ main() {
     fi
 
     # Download Env if requested
-    if [[ "$WANT_ENV" == "yes" ]]; then
+    if [[ "$WANT_ENV" == "yes" && ! -e "$ENV_DIR/fsb.env" ]]; then
         ui_info "Downloading sample configuration to $ENV_DIR/fsb.env..."
         if [[ ! -d "$ENV_DIR" ]]; then
             mkdir -p "$ENV_DIR" 2>/dev/null || sudo mkdir -p "$ENV_DIR"

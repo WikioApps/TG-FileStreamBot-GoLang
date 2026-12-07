@@ -43,7 +43,7 @@ func sessionOptions(id int64, onDisk bool) (*gotgproto.ClientOpts, error) {
 	return opts, nil
 }
 
-func startBot(token string, helper bool) (*gotgproto.Client, error) {
+func startBot(parent context.Context, token string, helper bool) (*gotgproto.Client, error) {
 	id, err := botID(token)
 	if err != nil {
 		return nil, err
@@ -52,13 +52,13 @@ func startBot(token string, helper bool) (*gotgproto.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	opts.NoUpdates = true // The main bot receives chat updates via the Bot API.
 	timeout := 120 * time.Second
 	if helper {
-		opts.NoUpdates = true
 		opts.Middlewares = helperMiddleware()
 		timeout = 30 * time.Second
 	}
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(parent)
 	opts.Context = ctx
 	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
 	client, err := gotgproto.NewClient(int(config.ValueOf.ApiID), config.ValueOf.ApiHash,
@@ -78,8 +78,8 @@ func startBot(token string, helper bool) (*gotgproto.Client, error) {
 	return client, nil
 }
 
-func StartClient(log *zap.Logger) (*gotgproto.Client, error) {
-	client, err := startBot(config.ValueOf.BotToken, false)
+func StartClient(ctx context.Context, log *zap.Logger) (*gotgproto.Client, error) {
+	client, err := startBot(ctx, config.ValueOf.BotToken, false)
 	if err != nil {
 		return nil, err
 	}

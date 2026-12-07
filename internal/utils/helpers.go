@@ -6,11 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"strings"
 
 	"github.com/celestix/gotgproto"
-	"github.com/celestix/gotgproto/ext"
 	"github.com/celestix/gotgproto/storage"
 	"github.com/gotd/td/tg"
 	"go.uber.org/zap"
@@ -158,50 +156,4 @@ func GetLogChannelPeer(ctx context.Context, api *tg.Client, peerStorage *storage
 	// Bruh, I literally have to call library internal functions at this point
 	peerStorage.AddPeer(channel.GetID(), channel.AccessHash, storage.TypeChannel, "")
 	return channel.AsInput(), nil
-}
-
-func ForwardToLog(ctx *ext.Context, fromChatID int64, messageID int) (*tg.Message, error) {
-	fromPeer := ctx.PeerStorage.GetInputPeerById(fromChatID)
-	if fromPeer.Zero() {
-		return nil, fmt.Errorf("unknown private chat %d", fromChatID)
-	}
-	toPeer, err := GetLogChannelPeer(ctx, ctx.Raw, ctx.PeerStorage)
-	if err != nil {
-		return nil, err
-	}
-	randomID := rand.Int63()
-	update, err := ctx.Raw.MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{
-		RandomID: []int64{randomID},
-		FromPeer: fromPeer,
-		ID:       []int{messageID},
-		ToPeer:   &tg.InputPeerChannel{ChannelID: toPeer.ChannelID, AccessHash: toPeer.AccessHash},
-	})
-	if err != nil {
-		return nil, err
-	}
-	return forwardedMessage(update, toPeer.ChannelID, randomID)
-}
-
-func forwardedMessage(response tg.UpdatesClass, channel, randomID int64) (*tg.Message, error) {
-	batch, ok := response.(interface{ GetUpdates() []tg.UpdateClass })
-	if !ok {
-		return nil, fmt.Errorf("unexpected forward response %T", response)
-	}
-	var id int
-	for _, update := range batch.GetUpdates() {
-		if mapping, ok := update.(*tg.UpdateMessageID); ok && mapping.RandomID == randomID {
-			id = mapping.ID
-			break
-		}
-	}
-	for _, update := range batch.GetUpdates() {
-		if entry, ok := update.(*tg.UpdateNewChannelMessage); ok {
-			if msg, ok := entry.Message.(*tg.Message); ok && msg.ID == id {
-				if peer, ok := msg.PeerID.(*tg.PeerChannel); ok && peer.ChannelID == channel {
-					return msg, nil
-				}
-			}
-		}
-	}
-	return nil, errors.New("Telegram did not return the forwarded log message")
 }

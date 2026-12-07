@@ -1,95 +1,41 @@
 package commands
 
 import (
-	"fmt"
-	"strings"
+	"context"
+	"time"
 
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
-
-	"github.com/celestix/gotgproto/dispatcher"
-	"github.com/celestix/gotgproto/dispatcher/handlers"
-	"github.com/celestix/gotgproto/ext"
-	"github.com/celestix/gotgproto/types"
-	"github.com/gotd/td/telegram/message/styling"
-	"github.com/gotd/td/tg"
+	"github.com/celestix/gotgproto"
+	"go.uber.org/zap"
 )
 
-func (m *command) LoadStream(dispatcher dispatcher.Dispatcher) {
-	log := m.log.Named("stream")
-	defer log.Sugar().Info("Loaded")
-	dispatcher.AddHandler(
-		handlers.NewMessage(nil, m.sendLink),
-	)
+// Run owns the main token's chat update stream. Helpers only read MTProto media.
+func Run(ctx context.Context, log *zap.Logger, main *gotgproto.Client, status Status, onFile func(*types.File), ready func()) {
+	api := newAPI(config.ValueOf.BotToken)
+	m := newCommands(api, log, main.Self.Username, status, publisher(api, func(ctx context.Context, id int) (*types.File, error) {
+		return utils.FileFromMessage(ctx, main, id)
+	}, onFile))
+	m.poll(ctx, api, ready)
 }
 
-func supportedMediaFilter(m *types.Message) (bool, error) {
-	if not := m.Media == nil; not {
-		return false, dispatcher.EndGroups
+func publisher(api *botAPI, read func(context.Context, int) (*types.File, error), onFile func(*types.File)) func(context.Context, int64, int, int) (fileLink, error) {
+	return func(ctx context.Context, chat int64, source, id int) (fileLink, error) {
+		if id == 0 {
+			var err error
+			id, err = api.forward(ctx, chat, source, config.ValueOf.LogChannelID)
+			if err != nil {
+				return fileLink{}, err
+			}
+		}
+		ctx, cancel := context.WithTimeout(ctx, time.Duration(config.ValueOf.StreamTimeoutSec)*time.Second)
+		defer cancel()
+		f, err := read(ctx, id)
+		if err != nil {
+			return fileLink{sourceID: source, logID: id}, err
+		}
+		onFile(f)
+		return newFileLink(source, id, f), nil
 	}
-	switch m.Media.(type) {
-	case *tg.MessageMediaDocument:
-		return true, nil
-	case *tg.MessageMediaPhoto:
-		return true, nil
-	case tg.MessageMediaClass:
-		return false, dispatcher.EndGroups
-	default:
-		return false, nil
-	}
-}
-
-func (m *command) sendLink(ctx *ext.Context, u *ext.Update) error {
-	chatID, ok := authorizedSender(ctx, u)
-	if !ok {
-		return dispatcher.EndGroups
-	}
-	supported, err := supportedMediaFilter(u.EffectiveMessage)
-	if err != nil {
-		return err
-	}
-	if !supported {
-		ctx.Reply(u, ext.ReplyTextString("Sorry, this message type is unsupported."), nil)
-		return dispatcher.EndGroups
-	}
-	msg, err := utils.ForwardToLog(ctx, chatID, u.EffectiveMessage.ID)
-	if err != nil {
-		utils.Logger.Sugar().Error(err)
-		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
-		return dispatcher.EndGroups
-	}
-	file, err := utils.FileFromMedia(msg.Media)
-	if err != nil {
-		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
-		return dispatcher.EndGroups
-	}
-	m.onFile(file)
-	hash := utils.GetShortHash(utils.FileHash(file))
-	link := fmt.Sprintf("%s/stream/%d?hash=%s", strings.TrimRight(config.ValueOf.Host, "/"), msg.ID, hash)
-	text := styling.Code(link)
-	row := tg.KeyboardButtonRow{
-		Buttons: []tg.KeyboardButtonClass{
-			&tg.KeyboardButtonURL{
-				Text: "Download",
-				URL:  link + "&d=true",
-			},
-		},
-	}
-	contentType := file.ContentType()
-	if strings.HasPrefix(contentType, "video/") || strings.HasPrefix(contentType, "audio/") || contentType == "application/pdf" {
-		row.Buttons = append(row.Buttons, &tg.KeyboardButtonURL{
-			Text: "Stream",
-			URL:  link,
-		})
-	}
-	opts := &ext.ReplyOpts{NoWebpage: true, ReplyToMessageId: u.EffectiveMessage.ID}
-	if !strings.Contains(link, "http://localhost") {
-		opts.Markup = &tg.ReplyInlineMarkup{Rows: []tg.KeyboardButtonRow{row}}
-	}
-	_, err = ctx.Reply(u, ext.ReplyTextStyledText(text), opts)
-	if err != nil {
-		utils.Logger.Sugar().Error(err)
-		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
-	}
-	return dispatcher.EndGroups
 }

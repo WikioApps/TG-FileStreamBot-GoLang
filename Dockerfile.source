@@ -1,0 +1,13 @@
+FROM golang:1.25-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOGC=35 go build -p=2 -trimpath -ldflags="-s -w" -o /out/fsb ./cmd/fsb
+
+FROM alpine:3.22
+WORKDIR /tmp
+ENV TMPDIR=/tmp GOMEMLIMIT=90MiB GOGC=50
+COPY --from=build /out/fsb /usr/local/bin/fsb
+EXPOSE 8080
+CMD ["/usr/local/bin/fsb", "run"]

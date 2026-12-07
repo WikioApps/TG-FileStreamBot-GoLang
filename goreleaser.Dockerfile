@@ -1,5 +1,8 @@
-FROM scratch
+FROM alpine:3.22
 ARG TARGETOS
 ARG TARGETARCH
-COPY ${TARGETOS}/${TARGETARCH}/fsb /app/fsb
-ENTRYPOINT ["/app/fsb", "run"]
+WORKDIR /tmp
+ENV TMPDIR=/tmp GOMEMLIMIT=90MiB GOGC=50
+COPY ${TARGETOS}/${TARGETARCH}/fsb /usr/local/bin/fsb
+EXPOSE 8080
+CMD ["/usr/local/bin/fsb", "run"]

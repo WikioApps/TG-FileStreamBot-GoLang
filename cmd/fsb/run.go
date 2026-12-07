@@ -1,8 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"EverythingSuckz/fsb/config"
@@ -17,74 +23,102 @@ import (
 	"go.uber.org/zap"
 )
 
-var runCmd = &cobra.Command{
-	Use:                "run",
-	Short:              "Run the bot with the given configuration.",
-	DisableSuggestions: false,
-	Run:                runApp,
-}
+var runCmd = &cobra.Command{Use: "run", Short: "Run the Telegram bot and HTTP service", DisableSuggestions: true, RunE: runApp}
+var startTime = time.Now()
 
-var startTime time.Time = time.Now()
-
-func runApp(cmd *cobra.Command, args []string) {
-	// Initialize logging before reading the environment.
+func runApp(cmd *cobra.Command, args []string) error {
 	utils.InitLogger(false)
 	config.Load(utils.Logger, cmd)
-	// reinitialize with correct dev mode
-	utils.InitLogger(config.ValueOf.Dev)
-	log := utils.Logger
-	mainLogger := log.Named("Main")
-	mainLogger.Info("Starting server")
 	cfg := config.ValueOf
+	utils.InitLogger(cfg.Dev)
+	log := utils.Logger
 	timeout := time.Duration(cfg.StreamTimeoutSec) * time.Second
 	pool := stream.NewPool(cfg.StreamConcurrency, cfg.StreamBufferCount, timeout, cfg.StreamMaxRetries)
-	router := getRouter(log, pool)
-
-	mainBot, err := bot.StartClient(log)
-	if err != nil {
-		log.Sugar().Fatalf("Failed to start main bot: %v", err)
-	}
 	ready := make(chan struct{})
-	botCtx := mainBot.CreateContext()
-	commands.Load(log, mainBot.Dispatcher, func(file *types.File) {
-		select {
-		case <-ready:
-		default:
+	mediaReady := make(chan struct{})
+	server := &http.Server{Handler: getRouter(log, pool, ready, mediaReady), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	log.Info("HTTP server listening", zap.Int("port", cfg.Port))
+	startFailed := make(chan error, 1)
+	go func() {
+		main, err := bot.StartClient(ctx, log)
+		if err != nil {
+			startFailed <- fmt.Errorf("start main Telegram bot: %w", err)
 			return
 		}
+		bot.StartWorkers(ctx, log, main)
 		clients := bot.GetAllClients()
-		pool.Prime(botCtx, file, clients[0].GetFile)
-		for _, helper := range clients[1:] {
-			helper.WarmMedia(botCtx, file.DCID, timeout)
+		info := commands.Status{Started: startTime, Version: versionString, Expected: 1 + len(cfg.MultiTokens)}
+		for _, c := range clients {
+			info.Bots = append(info.Bots, c.Self.Username)
 		}
-	})
-	bot.StartWorkers(log, mainBot)
-	close(ready)
-	bot.StartUserBot(log)
-	mainLogger.Info("Server started", zap.Int("port", config.ValueOf.Port))
-	mainLogger.Info("File Stream Bot", zap.String("version", versionString))
-	mainLogger.Sugar().Infof("Server is running at %s", config.ValueOf.Host)
-	err = router.Run(fmt.Sprintf(":%d", config.ValueOf.Port))
-	if err != nil {
-		mainLogger.Sugar().Fatalf("Server failed to start: %v", err)
+		go bot.StartUserBot(ctx, log)
+		close(mediaReady)
+		commands.Run(ctx, log, main, info, func(f *types.File) {
+			pool.Prime(ctx, f, clients[0].GetFile)
+			for _, helper := range clients[1:] {
+				helper.WarmMedia(ctx, f.DCID, timeout)
+			}
+		}, func() {
+			close(ready)
+			log.Info("Streaming service and Telegram menu ready", zap.Int("accounts", len(clients)))
+		})
+	}()
+	select {
+	case err := <-startFailed:
+		_ = server.Close()
+		return err
+	case err := <-served:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		err := server.Shutdown(shutdown)
+		if err != nil {
+			_ = server.Close()
+		}
+		return err
 	}
 }
 
-func getRouter(log *zap.Logger, pool *stream.Pool) *gin.Engine {
+func getRouter(log *zap.Logger, pool *stream.Pool, ready, mediaReady <-chan struct{}) *gin.Engine {
 	if config.ValueOf.Dev {
 		gin.SetMode(gin.DebugMode)
 	} else {
 		gin.SetMode(gin.ReleaseMode)
 	}
-	router := gin.Default()
-	router.Use(gin.ErrorLogger())
-	router.GET("/", func(ctx *gin.Context) {
-		ctx.JSON(http.StatusOK, types.RootResponse{
-			Message: "Server is running.",
-			Ok:      true,
-			Uptime:  utils.TimeFormat(uint64(time.Since(startTime).Seconds())),
-			Version: versionString,
-		})
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.GET("/", func(c *gin.Context) {
+		c.JSON(http.StatusOK, types.RootResponse{Message: "Server is running.", Ok: true, Uptime: utils.TimeFormat(uint64(time.Since(startTime).Seconds())), Version: versionString})
+	})
+	router.GET("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
+	router.GET("/readyz", func(c *gin.Context) {
+		select {
+		case <-ready:
+			c.Status(http.StatusOK)
+		default:
+			c.Status(http.StatusServiceUnavailable)
+		}
+	})
+	router.Use(func(c *gin.Context) {
+		select {
+		case <-mediaReady:
+			c.Next()
+		default:
+			c.Header("Retry-After", "2")
+			c.AbortWithStatus(http.StatusServiceUnavailable)
+		}
 	})
 	routes.Load(log, router, pool)
 	return router

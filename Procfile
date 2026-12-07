@@ -1,1 +1,1 @@
-web: fsb run
+web: bin/fsb run

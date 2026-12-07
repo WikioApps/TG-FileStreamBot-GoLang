@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: telegram-file-stream
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /readyz
+    envVars:
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USERS
+        sync: false
+      - key: LOG_CHANNEL
+        sync: false
+      - key: GOMEMLIMIT
+        value: 90MiB
+      - key: GOGC
+        value: "50"
