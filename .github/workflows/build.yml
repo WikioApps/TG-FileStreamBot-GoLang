@@ -68,7 +68,17 @@ jobs:
           gh release upload latest fsb-checksums.txt --clobber
           git tag -f latest "$GITHUB_SHA"
           git push --force origin refs/tags/latest
-      - name: Smoke-test the release Dockerfile
+      - name: Build the image with the full checkout
+        run: docker build -t fsb:checkout .
+      - name: Build the image with only the Dockerfile
         run: |
-          docker build -t fsb:verified .
-          docker run --rm --read-only --tmpfs /tmp --memory=128m fsb:verified /usr/local/bin/fsb --version
+          context=$(mktemp -d)
+          cp Dockerfile "$context/"
+          docker build --no-cache -t fsb:deplexo "$context"
+      - name: Verify both images contain the published binary
+        run: |
+          expected=$(sha256sum fsb-linux-amd64 | cut -d' ' -f1)
+          for image in fsb:checkout fsb:deplexo; do
+            docker run --rm --read-only --tmpfs /tmp --memory=128m -e EXPECTED="$expected" "$image" \
+              sh -ec 'echo "$EXPECTED  /usr/local/bin/fsb" | sha256sum -c -; /usr/local/bin/fsb --version'
+          done
