@@ -7,22 +7,25 @@ import (
 	"time"
 
 	"EverythingSuckz/fsb/internal/types"
-	"github.com/celestix/gotgproto"
+	"EverythingSuckz/fsb/internal/utils"
+	"github.com/celestix/gotgproto/storage"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
 
 type StreamClient struct {
-	*gotgproto.Client
+	*telegram.Client
+	Self  *tg.User
+	peers *storage.PeerStorage
 	media mediaConnection
 
 	waitMu    sync.Mutex
 	waitUntil time.Time
 }
 
-func newStreamClient(client *gotgproto.Client) *StreamClient {
-	return &StreamClient{Client: client, media: newMediaConnection()}
+func (c *StreamClient) File(ctx context.Context, messageID int) (*types.File, error) {
+	return utils.FileFromMessage(ctx, c.API(), c.peers, messageID)
 }
 
 func (c *StreamClient) GetFile(ctx context.Context, dc int, r *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
@@ -34,7 +37,7 @@ func (c *StreamClient) GetFile(ctx context.Context, dc int, r *tg.UploadGetFileR
 	}
 	var res tg.UploadFileClass
 	var err error
-	client := c.Client.Client
+	client := c.Client
 	if dc == 0 || dc == client.Config().ThisDC {
 		res, err = client.API().UploadGetFile(ctx, r)
 	} else {
@@ -64,7 +67,7 @@ func (c *StreamClient) GetFile(ctx context.Context, dc int, r *tg.UploadGetFileR
 type openDC func(context.Context, int, int64) (telegram.CloseInvoker, error)
 
 func (c *StreamClient) openMedia(ctx context.Context, dc int, maxConn int64) (telegram.CloseInvoker, error) {
-	client := c.Client.Client
+	client := c.Client
 	return openMediaDC(ctx, dc, maxConn, client.Config().DCOptions, client.MediaOnly, client.DC)
 }
 
@@ -96,7 +99,7 @@ func openMediaDC(ctx context.Context, dc int, maxConn int64, options []tg.DCOpti
 // A helper may finish foreign-DC authorization while the admin opens the link.
 // Never displace an in-flight transfer, queue a warmup or open a second pool.
 func (c *StreamClient) WarmMedia(ctx context.Context, dc int, timeout time.Duration) {
-	if dc != 0 && dc != c.Client.Client.Config().ThisDC {
+	if dc != 0 && dc != c.Client.Config().ThisDC {
 		c.media.warm(ctx, dc, timeout, c.openMedia)
 	}
 }

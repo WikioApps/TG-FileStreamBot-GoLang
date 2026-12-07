@@ -5,18 +5,15 @@ import (
 	"time"
 
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/types"
-	"EverythingSuckz/fsb/internal/utils"
-	"github.com/celestix/gotgproto"
 	"go.uber.org/zap"
 )
 
 // Run owns the main token's chat update stream. Helpers only read MTProto media.
-func Run(ctx context.Context, log *zap.Logger, main *gotgproto.Client, status Status, onFile func(*types.File), ready func()) {
+func Run(ctx context.Context, log *zap.Logger, main *bot.StreamClient, status Status, onFile func(*types.File), ready func()) {
 	api := newAPI(config.ValueOf.BotToken)
-	m := newCommands(api, log, main.Self.Username, status, publisher(api, func(ctx context.Context, id int) (*types.File, error) {
-		return utils.FileFromMessage(ctx, main, id)
-	}, onFile))
+	m := newCommands(api, log, main.Self.Username, status, publisher(api, main.File, onFile))
 	m.poll(ctx, api, ready)
 }
 

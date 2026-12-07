@@ -16,9 +16,7 @@ type UserBotStruct struct {
 	client *gotgproto.Client
 }
 
-var UserBot *UserBotStruct = &UserBotStruct{}
-
-func StartUserBot(ctx context.Context, l *zap.Logger) {
+func StartUserBot(ctx context.Context, l *zap.Logger, workers *Workers) {
 	log := l.Named("USERBOT")
 	if config.ValueOf.UserSession == "" {
 		return
@@ -39,16 +37,21 @@ func StartUserBot(ctx context.Context, l *zap.Logger) {
 		log.Error("Failed to start userbot", zap.Error(err))
 		return
 	}
-	UserBot.log = log
-	UserBot.client = client
+	userbot := &UserBotStruct{log: log, client: client}
 	log.Info("Userbot started", zap.String("username", client.Self.Username), zap.String("FirstName", client.Self.FirstName), zap.String("LastName", client.Self.LastName))
-	if err := UserBot.AddBotsAsAdmins(); err != nil {
-		log.Error("Failed to add bots as admins", zap.Error(err))
-		return
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-workers.joined:
+			if err := userbot.AddBotsAsAdmins(workers.Clients()); err != nil {
+				log.Error("Failed to add bots as admins", zap.Error(err))
+			}
+		}
 	}
 }
 
-func (u *UserBotStruct) AddBotsAsAdmins() error {
+func (u *UserBotStruct) AddBotsAsAdmins(clients []*StreamClient) error {
 	u.log.Info("Preparing to add bots as admins")
 	ctx := u.client.CreateContext()
 	channel := config.ValueOf.LogChannelID
@@ -92,7 +95,7 @@ func (u *UserBotStruct) AddBotsAsAdmins() error {
 			currentAdmins = append(currentAdmins, user.UserID)
 		}
 	}
-	for _, bot := range GetAllClients() {
+	for _, bot := range clients {
 		isAdmin := false
 		for _, admin := range currentAdmins {
 			if admin == bot.Self.ID {

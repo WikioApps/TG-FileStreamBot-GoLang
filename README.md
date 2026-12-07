@@ -10,8 +10,8 @@ Send a file to the bot in a private chat. It returns a file card with **Play** o
 | `/link` | Reply to one of your files to get its link, or open the submission instructions. |
 | `/recent` | Reopen your last eight file links from this process session. |
 | `/help` | See the playback instructions, sharing rules and command list. |
-| `/status` | See uptime, started bot accounts, download workers and the prefetch window. |
-| `/bots` | See which main and helper accounts started. |
+| `/status` | See uptime, online bot accounts, download workers and the prefetch window. |
+| `/bots` | See which accounts are online, connecting, retrying, or need credentials. |
 | `/ping` | Measure a round trip from the service to Telegram. |
 | `/about` | Check the running version and access rules. |
 
@@ -53,13 +53,13 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o fsb ./cmd/fsb
 ./fsb run
 ```
 
-The HTTP listener binds to the assigned port during startup. Use `/healthz` for liveness and `/readyz` for readiness after the media clients start and Telegram accepts the first update poll. Keep the host's proxy configured for long-lived streaming responses and HTTP byte ranges.
+The HTTP listener binds to the assigned port during startup. Use `/healthz` for liveness and `/readyz` once the main account connects and Telegram accepts the first update poll. Helpers connect in the background, with up to two logins at once. Each login allows 90 seconds for a data-center move and three minutes overall. After a transient failure, the helper retries automatically and joins new streams when online. Open `/bots` and tap **Refresh** to check all four accounts. Keep the host's proxy configured for long-lived streaming responses and HTTP byte ranges.
 
 ## Streaming
 
 Playback and direct downloads share an ordered, bounded worker pool. Each bot obtains its own fresh file reference and reads 1 MiB blocks for large files. The process can warm the opening block and retains up to two 1 MiB blocks for repeated player probes. The stream resumes from a new bot on retry and refreshes expired references.
 
-The defaults are four concurrent data RPCs, eight in-flight or reordered blocks, a 15-second block timeout, three retries, `GOMEMLIMIT=90MiB` and `GOGC=50`. Set Go runtime overrides in the process environment before launch. The Go release workflow exercises an ordered 4 GiB download with simulated Telegram accounts under a read-only 128 MiB container.
+The defaults are four concurrent data RPCs, eight in-flight or reordered blocks, a 15-second block timeout, three retries, `GOMEMLIMIT=90MiB` and `GOGC=50`. Set Go runtime overrides in the process environment before launch. The release workflow tests four MTProto logins against local Telegram data centers, including two slow migrations, and an ordered 4 GiB download with simulated accounts. Each check runs in a read-only 128 MiB container.
 
 ## Credits and license
 

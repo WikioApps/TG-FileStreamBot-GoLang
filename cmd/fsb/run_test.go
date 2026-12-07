@@ -6,13 +6,14 @@ import (
 	"testing"
 	"time"
 
+	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/stream"
 	"go.uber.org/zap"
 )
 
 func TestHealthDuringTelegramStartup(t *testing.T) {
 	ready, media := make(chan struct{}), make(chan struct{})
-	r := getRouter(zap.NewNop(), stream.NewPool(4, 8, time.Second, 3), ready, media)
+	r := getRouter(zap.NewNop(), stream.NewPool(4, 8, time.Second, 3), new(bot.Workers), ready, media)
 	check := func(path string, want int) {
 		t.Helper()
 		w := httptest.NewRecorder()

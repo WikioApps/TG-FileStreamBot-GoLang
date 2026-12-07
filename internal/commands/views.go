@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
 )
@@ -30,8 +31,7 @@ var menuCommands = []struct{ name, description string }{
 }
 
 type Status struct {
-	Bots     []string // Main bot first, followed by successfully started helpers.
-	Expected int
+	Accounts func() []bot.AccountStatus
 	Started  time.Time
 	Version  string
 }
@@ -126,24 +126,32 @@ func aboutPage(s Status) page {
 func statusPage(s Status) page {
 	uptime := max(time.Duration(0), time.Since(s.Started)).Truncate(time.Second)
 	c := config.ValueOf
-	return page{HTML: fmt.Sprintf("<h2>Service status</h2><ul><li><b>Streaming accounts</b> · %d of %d started</li><li><b>Uptime</b> · %s</li><li><b>Download workers</b> · %d</li><li><b>Prefetch window</b> · %d blocks</li></ul>", len(s.Bots), s.Expected, uptime, c.StreamConcurrency, c.StreamBufferCount) +
+	accounts := s.Accounts()
+	online := 0
+	for _, a := range accounts {
+		if a.State == "Online" {
+			online++
+		}
+	}
+	return page{HTML: fmt.Sprintf("<h2>Service status</h2><ul><li><b>Streaming accounts</b> · %d of %d online</li><li><b>Uptime</b> · %s</li><li><b>Download workers</b> · %d</li><li><b>Prefetch window</b> · %d blocks</li></ul>", online, len(accounts), uptime, c.StreamConcurrency, c.StreamBufferCount) +
 		row(nav("bots", "View bots"), nav("ping", "Ping"), nav("status", "Refresh")) + row(homeButton())}
 }
 
 func botsPage(s Status) page {
 	var b strings.Builder
 	b.WriteString("<h2>Streaming accounts</h2>")
-	for i, name := range s.Bots {
+	for i, account := range s.Accounts() {
 		role := "Main bot"
 		if i > 0 {
 			role = fmt.Sprintf("Helper %d", i)
 		}
-		b.WriteString("<p><b>" + role + "</b> · @" + html.EscapeString(name) + "</p>")
+		label := account.State
+		if account.Username != "" {
+			label = "@" + account.Username + " · " + label
+		}
+		b.WriteString("<p><b>" + role + "</b> · " + html.EscapeString(label) + "</p>")
 	}
-	if len(s.Bots) < s.Expected {
-		b.WriteString("<p>Some configured accounts have not started. Check the startup logs.</p>")
-	}
-	b.WriteString(row(nav("status", "Status"), homeButton()))
+	b.WriteString(row(nav("bots", "Refresh"), nav("status", "Status"), homeButton()))
 	return page{HTML: b.String()}
 }
 

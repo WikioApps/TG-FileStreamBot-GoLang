@@ -1,17 +1,15 @@
 package utils
 
 import (
-	"EverythingSuckz/fsb/config"
-	"EverythingSuckz/fsb/internal/types"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/celestix/gotgproto"
+	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/types"
 	"github.com/celestix/gotgproto/storage"
 	"github.com/gotd/td/tg"
-	"go.uber.org/zap"
 )
 
 // IsClientDisconnectError checks if the error is due to client disconnecting
@@ -30,14 +28,14 @@ func IsClientDisconnectError(err error) bool {
 // telegram helper functions
 // TODO: move these to a separate package if they grow too large
 
-func GetTGMessage(ctx context.Context, client *gotgproto.Client, messageID int) (*tg.Message, error) {
+func GetTGMessage(ctx context.Context, api *tg.Client, peers *storage.PeerStorage, messageID int) (*tg.Message, error) {
 	inputMessageID := tg.InputMessageClass(&tg.InputMessageID{ID: messageID})
-	channel, err := GetLogChannelPeer(ctx, client.API(), client.PeerStorage)
+	channel, err := GetLogChannelPeer(ctx, api, peers)
 	if err != nil {
 		return nil, err
 	}
 	messageRequest := tg.ChannelsGetMessagesRequest{Channel: channel, ID: []tg.InputMessageClass{inputMessageID}}
-	res, err := client.API().ChannelsGetMessages(ctx, &messageRequest)
+	res, err := api.ChannelsGetMessages(ctx, &messageRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -115,10 +113,8 @@ func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 	return nil, fmt.Errorf("unexpected type %T", media)
 }
 
-func FileFromMessage(ctx context.Context, client *gotgproto.Client, messageID int) (*types.File, error) {
-	log := Logger.Named("GetMessageMedia")
-	log.Debug("Fetching fresh file properties from message ID", zap.Int("messageID", messageID), zap.Int64("clientID", client.Self.ID))
-	message, err := GetTGMessage(ctx, client, messageID)
+func FileFromMessage(ctx context.Context, api *tg.Client, peers *storage.PeerStorage, messageID int) (*types.File, error) {
+	message, err := GetTGMessage(ctx, api, peers, messageID)
 	if err != nil {
 		return nil, err
 	}

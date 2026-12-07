@@ -23,17 +23,24 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test -race ./...
-      - name: Stream 4 GiB with a read-only root and a 128 MiB memory limit
+      - name: Verify slow helper logins and a 4 GiB stream under 128 MiB
         run: |
-          CGO_ENABLED=0 go test -c -ldflags="-s -w" -o "$RUNNER_TEMP/fsb.test" ./internal/routes
-          docker run --rm --read-only --memory=128m --memory-swap=128m \
-            --tmpfs /tmp:rw,nosuid,nodev,size=8m --user 65534:65534 -w / \
-            -e GOMEMLIMIT=90MiB -e GOGC=50 -e FSB_TEST_4G=1 \
-            -v "$RUNNER_TEMP/fsb.test:/fsb.test:ro" alpine:3.22 \
-            sh -ec '/fsb.test -test.run "^TestDeplexoStream4GiB$" -test.v
-              peak=$(cat /sys/fs/cgroup/memory.peak || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes)
-              echo "Peak container memory: $peak bytes"
-              test "$peak" -lt $((120 * 1024 * 1024))'
+          check_container() {
+            package=$1
+            name=$2
+            binary="$RUNNER_TEMP/$package.test"
+            CGO_ENABLED=0 go test -c -ldflags="-s -w" -o "$binary" "./internal/$package"
+            docker run --rm --read-only --memory=128m --memory-swap=128m \
+              --tmpfs /tmp:rw,nosuid,nodev,size=8m --user 65534:65534 -w / \
+              -e GOMEMLIMIT=90MiB -e GOGC=50 -e FSB_TEST_4G=1 -e CHECK="$name" \
+              -v "$binary:/fsb.test:ro" alpine:3.22 \
+              sh -ec '/fsb.test -test.run "^${CHECK}$" -test.v
+                peak=$(cat /sys/fs/cgroup/memory.peak || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes)
+                echo "$CHECK peak container memory: $peak bytes"
+                test "$peak" -lt $((120 * 1024 * 1024))'
+          }
+          check_container bot TestFourBotsLogInAcrossDCs
+          check_container routes TestDeplexoStream4GiB
 
   portable:
     runs-on: ubuntu-latest

@@ -19,12 +19,12 @@ import (
 	"go.uber.org/zap"
 )
 
-func Load(log *zap.Logger, r *gin.Engine, pool *stream.Pool) {
+func Load(log *zap.Logger, r *gin.Engine, pool *stream.Pool, workers *bot.Workers) {
 	c := config.ValueOf
 	timeout := time.Duration(c.StreamTimeoutSec) * time.Second
 	log = log.Named("Stream")
 	handler := streamHandler(pool, c.StreamBufferCount, log, func(ctx context.Context, id int) (*stream.File, error) {
-		return streamSources(ctx, bot.GetAllClients(), id, timeout, log)
+		return streamSources(ctx, workers.Clients(), id, timeout, log)
 	})
 	r.GET("/stream/:messageID", handler)
 	r.HEAD("/stream/:messageID", handler)
@@ -35,7 +35,7 @@ func streamSources(ctx context.Context, clients []*bot.StreamClient, id int, tim
 	sources := make([]*stream.Source, len(clients))
 	for i, client := range clients {
 		sources[i] = stream.NewSource(client.GetFile, func(ctx context.Context) (*types.File, error) {
-			file, err := utils.FileFromMessage(ctx, client.Client, id)
+			file, err := client.File(ctx, id)
 			if err != nil && ctx.Err() == nil {
 				log.Warn("Bot could not read the log message", zap.Int64("botID", client.Self.ID), zap.Error(err))
 			}

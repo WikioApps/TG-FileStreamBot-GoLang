@@ -36,7 +36,8 @@ func runApp(cmd *cobra.Command, args []string) error {
 	pool := stream.NewPool(cfg.StreamConcurrency, cfg.StreamBufferCount, timeout, cfg.StreamMaxRetries)
 	ready := make(chan struct{})
 	mediaReady := make(chan struct{})
-	server := &http.Server{Handler: getRouter(log, pool, ready, mediaReady), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
+	workers := new(bot.Workers)
+	server := &http.Server{Handler: getRouter(log, pool, workers, ready, mediaReady), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second}
 	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
 	if err != nil {
 		return err
@@ -48,28 +49,25 @@ func runApp(cmd *cobra.Command, args []string) error {
 	log.Info("HTTP server listening", zap.Int("port", cfg.Port))
 	startFailed := make(chan error, 1)
 	go func() {
-		main, err := bot.StartClient(ctx, log)
-		if err != nil {
-			startFailed <- fmt.Errorf("start main Telegram bot: %w", err)
-			return
-		}
-		bot.StartWorkers(ctx, log, main)
-		clients := bot.GetAllClients()
-		info := commands.Status{Started: startTime, Version: versionString, Expected: 1 + len(cfg.MultiTokens)}
-		for _, c := range clients {
-			info.Bots = append(info.Bots, c.Self.Username)
-		}
-		go bot.StartUserBot(ctx, log)
-		close(mediaReady)
-		commands.Run(ctx, log, main, info, func(f *types.File) {
-			pool.Prime(ctx, f, clients[0].GetFile)
-			for _, helper := range clients[1:] {
-				helper.WarmMedia(ctx, f.DCID, timeout)
-			}
-		}, func() {
-			close(ready)
-			log.Info("Streaming service and Telegram menu ready", zap.Int("accounts", len(clients)))
+		err := bot.RunMain(ctx, func(main *bot.StreamClient) {
+			log.Info("Main bot online", zap.String("username", main.Self.Username))
+			workers.Start(ctx, log, main, cfg.MultiTokens)
+			close(mediaReady)
+			go bot.StartUserBot(ctx, log, workers)
+			info := commands.Status{Started: startTime, Version: versionString, Accounts: workers.Status}
+			go commands.Run(ctx, log, main, info, func(f *types.File) {
+				pool.Prime(ctx, f, main.GetFile)
+				for _, helper := range workers.Clients()[1:] {
+					helper.WarmMedia(ctx, f.DCID, timeout)
+				}
+			}, func() {
+				close(ready)
+				log.Info("Streaming service and Telegram menu ready", zap.Int("accounts", len(workers.Clients())))
+			})
 		})
+		if ctx.Err() == nil {
+			startFailed <- fmt.Errorf("main Telegram bot: %w", err)
+		}
 	}()
 	select {
 	case err := <-startFailed:
@@ -91,7 +89,7 @@ func runApp(cmd *cobra.Command, args []string) error {
 	}
 }
 
-func getRouter(log *zap.Logger, pool *stream.Pool, ready, mediaReady <-chan struct{}) *gin.Engine {
+func getRouter(log *zap.Logger, pool *stream.Pool, workers *bot.Workers, ready, mediaReady <-chan struct{}) *gin.Engine {
 	if config.ValueOf.Dev {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -120,6 +118,6 @@ func getRouter(log *zap.Logger, pool *stream.Pool, ready, mediaReady <-chan stru
 			c.AbortWithStatus(http.StatusServiceUnavailable)
 		}
 	})
-	routes.Load(log, router, pool)
+	routes.Load(log, router, pool, workers)
 	return router
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/types"
 	"github.com/gotd/td/tg"
 	"go.uber.org/zap"
@@ -119,7 +120,9 @@ func fixture(t *testing.T) (*command, *fakeTelegram) {
 		}
 		return &types.File{ID: 42, DCID: 4, FileSize: 4 << 30, FileName: "A <film> & friends.mp4", MimeType: "video/mp4", Location: &tg.InputDocumentFileLocation{ID: 42}}, nil
 	}
-	m := newCommands(api, zap.NewNop(), "ExampleBot", Status{Started: time.Now(), Bots: []string{"main", "helper"}, Expected: 4, Version: "test"}, publisher(api, meta, func(*types.File) { f.primes++ }))
+	m := newCommands(api, zap.NewNop(), "ExampleBot", Status{Started: time.Now(), Accounts: func() []bot.AccountStatus {
+		return []bot.AccountStatus{{Username: "main", State: "Online"}, {Username: "helper", State: "Online"}, {State: "Connecting"}, {State: "Retrying"}}
+	}, Version: "test"}, publisher(api, meta, func(*types.File) { f.primes++ }))
 	return m, f
 }
 
@@ -317,5 +320,28 @@ func TestFileCardRetryAndNavigation(t *testing.T) {
 	dispatch(t, m, message(41, 9, "/help"))
 	if api.pageIDs[len(api.pageIDs)-1] != menu {
 		t.Fatal("navigation failed to reuse the menu")
+	}
+}
+
+func TestMenuReadsCurrentHelperStatus(t *testing.T) {
+	m, api := fixture(t)
+	accounts := []bot.AccountStatus{{Username: "main", State: "Online"}, {State: "Retrying"}}
+	m.status.Accounts = func() []bot.AccountStatus { return accounts }
+	dispatch(t, m, message(41, 1, "/status"))
+	if !strings.Contains(api.last.HTML, "1 of 2 online") {
+		t.Fatal(api.last)
+	}
+	dispatch(t, m, message(41, 2, "/bots"))
+	if !strings.Contains(api.last.HTML, "Retrying") {
+		t.Fatal(api.last)
+	}
+	accounts[1] = bot.AccountStatus{Username: "recovered", State: "Online"}
+	dispatch(t, m, message(41, 3, "/bots"))
+	if !strings.Contains(api.last.HTML, "@recovered") || strings.Contains(api.last.HTML, "Retrying") {
+		t.Fatal(api.last)
+	}
+	dispatch(t, m, message(41, 4, "/status"))
+	if !strings.Contains(api.last.HTML, "2 of 2 online") {
+		t.Fatal(api.last)
 	}
 }
