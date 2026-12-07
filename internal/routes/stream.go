@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 
+	"github.com/celestix/gotgproto"
 	"github.com/gotd/td/tg"
 	range_parser "github.com/quantumsheep/range-parser"
 	"go.uber.org/zap"
@@ -127,11 +129,44 @@ func getStreamRoute(ctx *gin.Context) {
 	ctx.Header("Content-Disposition", fmt.Sprintf("%s; filename=\"%s\"", disposition, file.FileName))
 
 	if r.Method != "HEAD" {
-		clients := bot.GetAllClients()
-		if len(clients) == 0 {
-			clients = append(clients, worker.Client)
+		allClients := bot.GetAllClients()
+		var clients []*gotgproto.Client
+		var locations []tg.InputFileLocationClass
+
+		if len(allClients) > 1 {
+			var wg sync.WaitGroup
+			var mu sync.Mutex
+			for _, c := range allClients {
+				if c == worker.Client {
+					mu.Lock()
+					clients = append(clients, c)
+					locations = append(locations, file.Location)
+					mu.Unlock()
+					continue
+				}
+				wg.Add(1)
+				go func(cl *gotgproto.Client) {
+					defer wg.Done()
+					f, err := utils.FileFromMessage(ctx, cl, messageID)
+					if err != nil {
+						log.Warn("Skipping worker for stream", zap.Error(err))
+						return
+					}
+					mu.Lock()
+					clients = append(clients, cl)
+					locations = append(locations, f.Location)
+					mu.Unlock()
+				}(c)
+			}
+			wg.Wait()
 		}
-		pipe, err := stream.NewStreamPipe(ctx, clients, file.Location, start, end, log)
+
+		if len(clients) == 0 {
+			clients = []*gotgproto.Client{worker.Client}
+			locations = []tg.InputFileLocationClass{file.Location}
+		}
+
+		pipe, err := stream.NewStreamPipe(ctx, clients, locations, start, end, log)
 		if err != nil {
 			log.Error("Failed to create stream pipe", zap.Error(err))
 			return
