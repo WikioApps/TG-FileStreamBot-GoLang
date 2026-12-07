@@ -43,8 +43,8 @@ type StreamPipe struct {
 
 	// tg connections
 	clients     []*gotgproto.Client
+	locations   []tg.InputFileLocationClass
 	startClient int
-	location    tg.InputFileLocationClass
 
 	// range stuff
 	start      int64
@@ -68,13 +68,13 @@ type StreamPipe struct {
 func NewStreamPipe(
 	ctx context.Context,
 	clients []*gotgproto.Client,
-	location tg.InputFileLocationClass,
+	locations []tg.InputFileLocationClass,
 	start, end int64,
 	log *zap.Logger,
 ) (io.ReadCloser, error) {
 
-	if len(clients) == 0 {
-		return nil, fmt.Errorf("no telegram clients available")
+	if len(clients) == 0 || len(clients) != len(locations) {
+		return nil, fmt.Errorf("invalid telegram clients/locations configuration")
 	}
 
 	if start > end {
@@ -92,8 +92,8 @@ func NewStreamPipe(
 		cancel:      cancel,
 		log:         log.Named("StreamPipe"),
 		clients:     clients,
+		locations:   locations,
 		startClient: startClient,
-		location:    location,
 		start:       start,
 		end:         end,
 		blockSize:   blockSize,
@@ -267,10 +267,11 @@ func (p *StreamPipe) downloadBlockWithRetry(blockNum int, offset int64) ([]byte,
 
 		clientIdx := (p.startClient + blockNum + attempt) % len(p.clients)
 		client := p.clients[clientIdx]
+		location := p.locations[clientIdx]
 
 		ctx, cancel := context.WithTimeout(p.ctx, time.Duration(config.ValueOf.StreamTimeoutSec)*time.Second)
 		data, err := utils.TimeFuncWithResult(p.log, "downloadBlock", func() ([]byte, error) {
-			return p.downloadBlock(ctx, client, offset)
+			return p.downloadBlock(ctx, client, location, offset)
 		})
 		cancel()
 
@@ -302,12 +303,12 @@ func (p *StreamPipe) downloadBlockWithRetry(blockNum int, offset int64) ([]byte,
 }
 
 // downloadBlock fetches a single block from Telegram.
-func (p *StreamPipe) downloadBlock(ctx context.Context, client *gotgproto.Client, offset int64) ([]byte, error) {
+func (p *StreamPipe) downloadBlock(ctx context.Context, client *gotgproto.Client, location tg.InputFileLocationClass, offset int64) ([]byte, error) {
 	p.log.Sugar().Debugf("Downloading block at offset %d (block size: %d)", offset, p.blockSize)
 	res, err := client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
 		Offset:   offset,
 		Limit:    int(p.blockSize),
-		Location: p.location,
+		Location: location,
 	})
 
 	if err != nil {
