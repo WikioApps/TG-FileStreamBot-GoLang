@@ -1,190 +1,151 @@
 package routes
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"EverythingSuckz/fsb/config"
 	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/stream"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
-	"context"
-	"fmt"
-	"io"
-	"net/http"
-	"strconv"
-	"sync"
-
-	"github.com/celestix/gotgproto"
-	"github.com/gotd/td/tg"
-	range_parser "github.com/quantumsheep/range-parser"
-	"go.uber.org/zap"
-
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
-var log *zap.Logger
-
 func (e *allRoutes) LoadHome(r *Route) {
-	log = e.log.Named("Stream")
-	defer log.Info("Loaded stream route")
-	r.Engine.GET("/stream/:messageID", getStreamRoute)
+	c := config.ValueOf
+	timeout := time.Duration(c.StreamTimeoutSec) * time.Second
+	pool := stream.NewPool(c.StreamConcurrency, c.StreamBufferCount, timeout, c.StreamMaxRetries)
+	log := e.log.Named("Stream")
+	handler := streamHandler(pool, c.StreamBufferCount, log, func(ctx context.Context, id int) (*stream.File, error) {
+		return streamSources(ctx, bot.GetAllClients(), id, timeout, log)
+	})
+	r.Engine.GET("/stream/:messageID", handler)
+	r.Engine.HEAD("/stream/:messageID", handler)
 }
 
-func getStreamRoute(ctx *gin.Context) {
-	w := ctx.Writer
-	r := ctx.Request
-
-	messageIDParm := ctx.Param("messageID")
-	messageID, err := strconv.Atoi(messageIDParm)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	authHash := ctx.Query("hash")
-	if authHash == "" {
-		http.Error(w, "missing hash param", http.StatusBadRequest)
-		return
-	}
-
-	worker := bot.GetNextWorker()
-
-	file, err := utils.TimeFuncWithResult(log, "FileFromMessage", func() (*types.File, error) {
-		return utils.FileFromMessage(ctx, worker.Client, messageID)
-	})
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	expectedHash := utils.PackFile(
-		file.FileName,
-		file.FileSize,
-		file.MimeType,
-		file.ID,
-	)
-	if !utils.CheckHash(authHash, expectedHash) {
-		http.Error(w, "invalid hash", http.StatusBadRequest)
-		return
-	}
-
-	// for photo messages
-	if file.FileSize == 0 {
-		res, err := worker.Client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
-			Location: file.Location,
-			Offset:   0,
-			Limit:    1024 * 1024,
+func streamSources(ctx context.Context, clients []*bot.StreamClient, id int, timeout time.Duration, log *zap.Logger) (*stream.File, error) {
+	sources := make([]*stream.Source, len(clients))
+	for i, client := range clients {
+		sources[i] = stream.NewSource(client.GetFile, func(ctx context.Context) (*types.File, error) {
+			file, err := utils.FileFromMessage(ctx, client.Client, id)
+			if err != nil && ctx.Err() == nil {
+				log.Warn("Bot could not read the log message", zap.Int64("botID", client.Self.ID), zap.Error(err))
+			}
+			return file, err
 		})
+	}
+	return stream.Resolve(ctx, sources, timeout)
+}
+
+func streamHandler(pool *stream.Pool, maxRequests int, log *zap.Logger, resolve func(context.Context, int) (*stream.File, error)) gin.HandlerFunc {
+	active := make(chan struct{}, maxRequests)
+	return func(c *gin.Context) {
+		w, r := c.Writer, c.Request
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		id, err := strconv.Atoi(c.Param("messageID"))
+		if err != nil || id <= 0 || c.Query("hash") == "" {
+			http.Error(w, "invalid message ID or missing hash", http.StatusBadRequest)
+			return
+		}
+		select {
+		case active <- struct{}{}:
+			defer func() { <-active }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "stream server busy", http.StatusServiceUnavailable)
+			return
+		}
+		resolved, err := resolve(ctx, id)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		result, ok := res.(*tg.UploadFile)
-		if !ok {
-			http.Error(w, "unexpected response", http.StatusInternalServerError)
+		file := resolved.Info
+		if !utils.CheckHash(c.Query("hash"), utils.FileHash(file)) {
+			http.Error(w, "invalid hash", http.StatusBadRequest)
 			return
 		}
-		fileBytes := result.GetBytes()
-		ctx.Header("Content-Disposition", fmt.Sprintf("inline; filename=\"%s\"", file.FileName))
-		if r.Method != "HEAD" {
-			ctx.Data(http.StatusOK, file.MimeType, fileBytes)
-		}
-		return
-	}
 
-	ctx.Header("Accept-Ranges", "bytes")
-	var start, end int64
-	rangeHeader := r.Header.Get("Range")
-
-	if rangeHeader == "" {
-		start = 0
-		end = file.FileSize - 1
-		w.WriteHeader(http.StatusOK)
-	} else {
-		ranges, err := range_parser.Parse(file.FileSize, r.Header.Get("Range"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		start = ranges[0].Start
-		end = ranges[0].End
-		ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, file.FileSize))
-		log.Info("Content-Range", zap.Int64("start", start), zap.Int64("end", end), zap.Int64("fileSize", file.FileSize))
-		w.WriteHeader(http.StatusPartialContent)
-	}
-
-	contentLength := end - start + 1
-	mimeType := file.MimeType
-
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-
-	ctx.Header("Content-Type", mimeType)
-	ctx.Header("Content-Length", strconv.FormatInt(contentLength, 10))
-
-	disposition := "inline"
-
-	if ctx.Query("d") == "true" {
-		disposition = "attachment"
-	}
-
-	ctx.Header("Content-Disposition", fmt.Sprintf("%s; filename=\"%s\"", disposition, file.FileName))
-
-	if r.Method != "HEAD" {
-		allClients := bot.GetAllClients()
-		var clients []*gotgproto.Client
-		var locations []tg.InputFileLocationClass
-
-		if len(allClients) > 1 {
-			var wg sync.WaitGroup
-			var mu sync.Mutex
-			for _, c := range allClients {
-				if c == worker.Client {
-					mu.Lock()
-					clients = append(clients, c)
-					locations = append(locations, file.Location)
-					mu.Unlock()
-					continue
-				}
-				wg.Add(1)
-				go func(cl *gotgproto.Client) {
-					defer wg.Done()
-					f, err := utils.FileFromMessage(ctx, cl, messageID)
-					if err != nil {
-						log.Warn("Skipping worker for stream", zap.Error(err))
-						return
-					}
-					mu.Lock()
-					clients = append(clients, cl)
-					locations = append(locations, f.Location)
-					mu.Unlock()
-				}(c)
-			}
-			wg.Wait()
-		}
-
-		if len(clients) == 0 {
-			clients = []*gotgproto.Client{worker.Client}
-			locations = []tg.InputFileLocationClass{file.Location}
-		}
-
-		refreshLocation := func(rCtx context.Context, cl *gotgproto.Client) (tg.InputFileLocationClass, error) {
-			f, err := utils.FileFromMessage(rCtx, cl, messageID)
+		w.Header().Set("Accept-Ranges", "bytes")
+		start, end := int64(0), file.FileSize-1
+		status := http.StatusOK
+		if header := r.Header.Get("Range"); header != "" {
+			start, end, err = byteRange(header, file.FileSize)
 			if err != nil {
-				return nil, err
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", file.FileSize))
+				http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
+				return
 			}
-			return f.Location, nil
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, file.FileSize))
+			status = http.StatusPartialContent
 		}
 
-		pipe, err := stream.NewStreamPipe(ctx, clients, locations, refreshLocation, start, end, log)
-		if err != nil {
-			log.Error("Failed to create stream pipe", zap.Error(err))
+		disposition := "inline"
+		if c.Query("d") == "true" {
+			disposition = "attachment"
+		}
+		contentType := file.ContentType()
+		w.Header().Set("X-Accel-Buffering", "no")
+		length := end - start + 1
+		w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": file.FileName}))
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		if r.Method == http.MethodHead || length == 0 {
+			w.WriteHeader(status)
 			return
 		}
-		defer pipe.Close()
-		if _, err := io.CopyN(w, pipe, contentLength); err != nil {
-			if !utils.IsClientDisconnectError(err) {
-				log.Error("Error while copying stream", zap.Error(err))
-			}
+
+		reader, err := pool.Open(ctx, resolved, start, end)
+		if err != nil {
+			log.Error("Cannot open stream", zap.Error(err))
+			http.Error(w, "cannot open stream", http.StatusInternalServerError)
+			return
+		}
+		defer reader.Close()
+		w.WriteHeader(status)
+		if _, err := io.CopyN(w, reader, length); err != nil && ctx.Err() == nil && !utils.IsClientDisconnectError(err) {
+			log.Error("Incomplete HTTP stream", zap.Int("messageID", id), zap.Error(err))
 		}
 	}
+}
+
+// Serve one byte range. For a multipart request, serve its first range as before.
+func byteRange(header string, size int64) (int64, int64, error) {
+	invalid := errors.New("unsatisfiable byte range")
+	value, ok := strings.CutPrefix(header, "bytes=")
+	first, _, _ := strings.Cut(value, ",")
+	lo, hi, dash := strings.Cut(strings.TrimSpace(first), "-")
+	if !ok || !dash || size <= 0 {
+		return 0, 0, invalid
+	}
+	if lo == "" {
+		suffix, err := strconv.ParseUint(hi, 10, 63)
+		if err != nil || suffix == 0 {
+			return 0, 0, invalid
+		}
+		return size - min(size, int64(suffix)), size - 1, nil
+	}
+	offset, err := strconv.ParseUint(lo, 10, 63)
+	if err != nil || int64(offset) >= size {
+		return 0, 0, invalid
+	}
+	end := size - 1
+	if hi != "" {
+		limit, err := strconv.ParseUint(hi, 10, 63)
+		if err != nil || limit < offset {
+			return 0, 0, invalid
+		}
+		end = min(end, int64(limit))
+	}
+	return int64(offset), end, nil
 }

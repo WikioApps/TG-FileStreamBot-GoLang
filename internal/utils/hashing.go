@@ -3,10 +3,16 @@ package utils
 import (
 	"EverythingSuckz/fsb/config"
 	"EverythingSuckz/fsb/internal/types"
+	"github.com/gotd/td/tg"
 )
 
-func PackFile(fileName string, fileSize int64, mimeType string, fileID int64) string {
-	return (&types.HashableFileStruct{FileName: fileName, FileSize: fileSize, MimeType: mimeType, FileID: fileID}).Pack()
+func FileHash(file *types.File) string {
+	size := file.FileSize
+	if _, photo := file.Location.(*tg.InputPhotoFileLocation); photo {
+		// Previously issued photo links used zero in the hash.
+		size = 0
+	}
+	return (&types.HashableFileStruct{FileName: file.FileName, FileSize: size, MimeType: file.MimeType, FileID: file.ID}).Pack()
 }
 
 func GetShortHash(fullHash string) string {

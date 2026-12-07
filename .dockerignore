@@ -1,0 +1,13 @@
+**
+!cmd
+!cmd/**
+!config
+!config/**
+!internal
+!internal/**
+!pkg
+!pkg/**
+!scripts
+!scripts/release-inputs.sh
+!go.mod
+!go.sum

@@ -1,20 +1,28 @@
 package bot
 
 import (
+	"context"
 	"time"
 
 	"github.com/gotd/contrib/middleware/floodwait"
 	"github.com/gotd/contrib/middleware/ratelimit"
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram"
-	"go.uber.org/zap"
+	"github.com/gotd/td/tg"
 	"golang.org/x/time/rate"
 )
 
-func GetFloodMiddleware(log *zap.Logger) []telegram.Middleware {
-	waiter := floodwait.NewSimpleWaiter().WithMaxRetries(10)
-	ratelimiter := ratelimit.New(rate.Every(time.Millisecond*100), 5)
-	return []telegram.Middleware{
-		waiter,
-		ratelimiter,
-	}
+func helperMiddleware() []telegram.Middleware {
+	control := telegram.MiddlewareFunc(func(next tg.Invoker) telegram.InvokeFunc {
+		limited := ratelimit.New(rate.Every(100*time.Millisecond), 5).Handle(next)
+		wait := floodwait.NewSimpleWaiter().WithMaxRetries(10).Handle(limited)
+		return func(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
+			if _, downloading := in.(*tg.UploadGetFileRequest); downloading {
+				// The block pool limits this RPC and StreamClient observes its flood waits.
+				return next.Invoke(ctx, in, out)
+			}
+			return wait(ctx, in, out)
+		}
+	})
+	return []telegram.Middleware{control}
 }

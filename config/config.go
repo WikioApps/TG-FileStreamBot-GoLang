@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -26,11 +26,11 @@ func (au *allowedUsers) Decode(value string) error {
 	if value == "" {
 		return nil
 	}
-	ids := strings.Split(string(value), ",")
+	ids := strings.Split(value, ",")
 	for _, id := range ids {
-		idInt, err := strconv.ParseInt(id, 10, 64)
-		if err != nil {
-			return err
+		idInt, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64)
+		if err != nil || idInt <= 0 {
+			return errors.New("ALLOWED_USERS requires positive numeric Telegram user IDs")
 		}
 		*au = append(*au, idInt)
 	}
@@ -49,7 +49,7 @@ type config struct {
 	UseSessionFile bool         `envconfig:"USE_SESSION_FILE" default:"true"`
 	UserSession    string       `envconfig:"USER_SESSION"`
 	UsePublicIP    bool         `envconfig:"USE_PUBLIC_IP" default:"false"`
-	AllowedUsers   allowedUsers `envconfig:"ALLOWED_USERS"`
+	AllowedUsers   allowedUsers `envconfig:"ALLOWED_USERS" required:"true"`
 	MultiTokens    []string
 
 	// stream specific config
@@ -59,7 +59,7 @@ type config struct {
 	StreamMaxRetries  int `envconfig:"STREAM_MAX_RETRIES" default:"3"`
 }
 
-var botTokenRegex = regexp.MustCompile(`MULTI\_TOKEN\d+=(.*)`)
+var botTokenRegex = regexp.MustCompile(`^MULTI_TOKEN[0-9]+$`)
 
 func (c *config) loadFromEnvFile(log *zap.Logger) {
 	envPath := filepath.Clean("fsb.env")
@@ -67,10 +67,7 @@ func (c *config) loadFromEnvFile(log *zap.Logger) {
 	err := godotenv.Load(envPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			log.Sugar().Errorf("ENV file not found: %s", envPath)
-			log.Sugar().Info("Please create fsb.env file")
-			log.Sugar().Info("For more info, refer: https://github.com/EverythingSuckz/TG-FileStreamBot/tree/golang#setting-up-things")
-			log.Sugar().Info("Please ignore this message if you are hosting it in a service like Heroku or other alternatives.")
+			log.Debug("Using process environment")
 		} else {
 			log.Fatal("Unknown error while parsing env file.", zap.Error(err))
 		}
@@ -109,9 +106,9 @@ func (c *config) loadConfigFromArgs(log *zap.Logger, cmd *cobra.Command) {
 	if botToken != "" {
 		os.Setenv("BOT_TOKEN", botToken)
 	}
-	logChannelID, _ := cmd.Flags().GetString("log-channel")
-	if logChannelID != "" {
-		os.Setenv("LOG_CHANNEL", logChannelID)
+	logChannelID, _ := cmd.Flags().GetInt64("log-channel")
+	if logChannelID != 0 {
+		os.Setenv("LOG_CHANNEL", strconv.FormatInt(logChannelID, 10))
 	}
 	dev, _ := cmd.Flags().GetBool("dev")
 	if dev {
@@ -171,13 +168,12 @@ func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) {
 	if err != nil {
 		log.Fatal("Error while parsing env variables", zap.Error(err))
 	}
-	var ipBlocked bool
-	ip, err := getIP(c.UsePublicIP)
-	if err != nil {
-		log.Error("Error while getting IP", zap.Error(err))
-		ipBlocked = true
-	}
 	if c.Host == "" {
+		ip, err := getIP(c.UsePublicIP)
+		ipBlocked := err != nil
+		if ipBlocked {
+			log.Error("Error while getting IP", zap.Error(err))
+		}
 		c.Host = "http://" + ip + ":" + strconv.Itoa(c.Port)
 		if c.UsePublicIP {
 			if ipBlocked {
@@ -189,20 +185,33 @@ func (c *config) setupEnvVars(log *zap.Logger, cmd *cobra.Command) {
 		}
 		log.Sugar().Info("HOST not set, automatically set to " + c.Host)
 	}
-	val := reflect.ValueOf(c).Elem()
-	for _, env := range os.Environ() {
-		if strings.HasPrefix(env, "MULTI_TOKEN") {
-			c.MultiTokens = append(c.MultiTokens, botTokenRegex.FindStringSubmatch(env)[1])
+	env := os.Environ()
+	sort.Strings(env)
+	c.MultiTokens = nil
+	for _, entry := range env {
+		key, value, _ := strings.Cut(entry, "=")
+		if botTokenRegex.MatchString(key) && strings.TrimSpace(value) != "" {
+			c.MultiTokens = append(c.MultiTokens, strings.TrimSpace(value))
 		}
 	}
-	val.FieldByName("MultiTokens").Set(reflect.ValueOf(c.MultiTokens))
 }
 
 func Load(log *zap.Logger, cmd *cobra.Command) {
 	log = log.Named("Config")
 	defer log.Info("Loaded config")
 	ValueOf.setupEnvVars(log, cmd)
-	ValueOf.LogChannelID = int64(stripInt(log, int(ValueOf.LogChannelID)))
+	if len(ValueOf.AllowedUsers) == 0 {
+		log.Fatal("Set ALLOWED_USERS to your numeric Telegram user ID")
+	}
+	if ValueOf.LogChannelID < 0 {
+		channel := strconv.FormatInt(ValueOf.LogChannelID, 10)
+		channel = strings.TrimPrefix(strings.TrimPrefix(channel, "-100"), "-")
+		id, err := strconv.ParseInt(channel, 10, 64)
+		if err != nil || id == 0 {
+			log.Fatal("Invalid LOG_CHANNEL")
+		}
+		ValueOf.LogChannelID = id
+	}
 	if ValueOf.HashLength == 0 {
 		log.Sugar().Info("HASH_LENGTH can't be 0, defaulting to 6")
 		ValueOf.HashLength = 6
@@ -223,12 +232,15 @@ func Load(log *zap.Logger, cmd *cobra.Command) {
 		log.Sugar().Info("STREAM_BUFFER_COUNT must be greater than 0, defaulting to 8")
 		ValueOf.StreamBufferCount = 8
 	}
+	// These are process-wide ceilings for the 128 MiB deployment.
+	ValueOf.StreamConcurrency = min(ValueOf.StreamConcurrency, 4)
+	ValueOf.StreamBufferCount = min(ValueOf.StreamBufferCount, 8)
 	if ValueOf.StreamTimeoutSec <= 0 {
 		log.Sugar().Info("STREAM_TIMEOUT_SEC must be greater than 0, defaulting to 30 seconds")
 		ValueOf.StreamTimeoutSec = 30
 	}
-	if ValueOf.StreamMaxRetries <= 0 {
-		log.Sugar().Info("STREAM_MAX_RETRIES must be greater than 0, defaulting to 3")
+	if ValueOf.StreamMaxRetries < 0 {
+		log.Sugar().Info("STREAM_MAX_RETRIES must be non-negative, defaulting to 3")
 		ValueOf.StreamMaxRetries = 3
 	}
 }
@@ -284,22 +296,4 @@ func checkIfIpAccessible(ip string) bool {
 	}
 	defer conn.Close()
 	return true
-}
-
-func stripInt(log *zap.Logger, a int) int {
-	strA := strconv.Itoa(abs(a))
-	lastDigits := strings.Replace(strA, "100", "", 1)
-	result, err := strconv.Atoi(lastDigits)
-	if err != nil {
-		log.Sugar().Fatalln(err)
-		return 0
-	}
-	return result
-}
-
-func abs(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
 }

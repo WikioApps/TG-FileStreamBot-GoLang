@@ -3,7 +3,6 @@ package main
 import (
 	"EverythingSuckz/fsb/config"
 	"EverythingSuckz/fsb/internal/bot"
-	"EverythingSuckz/fsb/internal/cache"
 	"EverythingSuckz/fsb/internal/routes"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
@@ -27,7 +26,7 @@ var runCmd = &cobra.Command{
 var startTime time.Time = time.Now()
 
 func runApp(cmd *cobra.Command, args []string) {
-	// initialize logger early so config loading is logged to file
+	// Initialize logging before reading the environment.
 	utils.InitLogger(false)
 	config.Load(utils.Logger, cmd)
 	// reinitialize with correct dev mode
@@ -41,12 +40,7 @@ func runApp(cmd *cobra.Command, args []string) {
 	if err != nil {
 		log.Sugar().Fatalf("Failed to start main bot: %v", err)
 	}
-	cache.InitCache(log)
-	workers, err := bot.StartWorkers(log)
-	if err != nil {
-		log.Sugar().Fatalf("Failed to start workers: %v", err)
-	}
-	workers.AddDefaultClient(mainBot, mainBot.Self)
+	bot.StartWorkers(log, mainBot)
 	bot.StartUserBot(log)
 	mainLogger.Info("Server started", zap.Int("port", config.ValueOf.Port))
 	mainLogger.Info("File Stream Bot", zap.String("version", versionString))

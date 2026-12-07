@@ -16,16 +16,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// https://stackoverflow.com/a/70802740/15807350
-func Contains[T comparable](s []T, e T) bool {
-	for _, v := range s {
-		if v == e {
-			return true
-		}
-	}
-	return false
-}
-
 // IsClientDisconnectError checks if the error is due to client disconnecting
 // e.g. user seeking in video, stopping playback, or network issues on client side
 func IsClientDisconnectError(err error) bool {
@@ -53,18 +43,23 @@ func GetTGMessage(ctx context.Context, client *gotgproto.Client, messageID int) 
 	if err != nil {
 		return nil, err
 	}
-	messages := res.(*tg.MessagesChannelMessages)
-	message := messages.Messages[0]
-	if _, ok := message.(*tg.Message); ok {
-		return message.(*tg.Message), nil
-	} else {
-		return nil, fmt.Errorf("this file was deleted")
+	changed, ok := res.AsModified()
+	if !ok || len(changed.GetMessages()) == 0 {
+		return nil, errors.New("file message is unavailable")
 	}
+	message, ok := changed.GetMessages()[0].(*tg.Message)
+	if !ok || message.ID != messageID {
+		return nil, errors.New("file message was deleted")
+	}
+	return message, nil
 }
 
 func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 	switch media := media.(type) {
 	case *tg.MessageMediaDocument:
+		if media.Document == nil {
+			return nil, errors.New("message has no document")
+		}
 		document, ok := media.Document.AsNotEmpty()
 		if !ok {
 			return nil, fmt.Errorf("unexpected type %T", media)
@@ -77,6 +72,7 @@ func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 			}
 		}
 		return &types.File{
+			DCID:     document.DCID,
 			Location: document.AsInputDocumentFileLocation(),
 			FileSize: document.Size,
 			FileName: fileName,
@@ -84,31 +80,39 @@ func FileFromMedia(media tg.MessageMediaClass) (*types.File, error) {
 			ID:       document.ID,
 		}, nil
 	case *tg.MessageMediaPhoto:
+		if media.Photo == nil {
+			return nil, errors.New("message has no photo")
+		}
 		photo, ok := media.Photo.AsNotEmpty()
 		if !ok {
 			return nil, fmt.Errorf("unexpected type %T", media)
 		}
-		sizes := photo.Sizes
-		if len(sizes) == 0 {
-			return nil, errors.New("photo has no sizes")
+		for i := len(photo.Sizes) - 1; i >= 0; i-- {
+			var size int
+			thumb := photo.Sizes[i]
+			switch s := thumb.(type) {
+			case *tg.PhotoSize:
+				size = s.Size
+			case *tg.PhotoSizeProgressive:
+				if len(s.Sizes) > 0 {
+					size = s.Sizes[len(s.Sizes)-1]
+				}
+			case *tg.PhotoCachedSize:
+				size = len(s.Bytes)
+			}
+			if size > 0 {
+				return &types.File{
+					DCID: photo.DCID,
+					Location: &tg.InputPhotoFileLocation{
+						ID: photo.ID, AccessHash: photo.AccessHash,
+						FileReference: photo.FileReference, ThumbSize: thumb.GetType(),
+					},
+					FileSize: int64(size), FileName: fmt.Sprintf("photo_%d.jpg", photo.ID),
+					MimeType: "image/jpeg", ID: photo.ID,
+				}, nil
+			}
 		}
-		photoSize := sizes[len(sizes)-1]
-		size, ok := photoSize.AsNotEmpty()
-		if !ok {
-			return nil, errors.New("photo size is empty")
-		}
-		location := new(tg.InputPhotoFileLocation)
-		location.ID = photo.GetID()
-		location.AccessHash = photo.GetAccessHash()
-		location.FileReference = photo.GetFileReference()
-		location.ThumbSize = size.GetType()
-		return &types.File{
-			Location: location,
-			FileSize: 0, // caller should judge if this is a photo or not
-			FileName: fmt.Sprintf("photo_%d.jpg", photo.GetID()),
-			MimeType: "image/jpeg",
-			ID:       photo.GetID(),
-		}, nil
+		return nil, errors.New("photo has no downloadable size")
 	}
 	return nil, fmt.Errorf("unexpected type %T", media)
 }
@@ -120,11 +124,7 @@ func FileFromMessage(ctx context.Context, client *gotgproto.Client, messageID in
 	if err != nil {
 		return nil, err
 	}
-	file, err := FileFromMedia(message.Media)
-	if err != nil {
-		return nil, err
-	}
-	return file, nil
+	return FileFromMedia(message.Media)
 }
 
 func GetLogChannelPeer(ctx context.Context, api *tg.Client, peerStorage *storage.PeerStorage) (*tg.InputChannel, error) {
@@ -160,17 +160,18 @@ func GetLogChannelPeer(ctx context.Context, api *tg.Client, peerStorage *storage
 	return channel.AsInput(), nil
 }
 
-func ForwardMessages(ctx *ext.Context, fromChatId, toChatId int64, messageID int) (*tg.Updates, error) {
-	fromPeer := ctx.PeerStorage.GetInputPeerById(fromChatId)
+func ForwardToLog(ctx *ext.Context, fromChatID int64, messageID int) (*tg.Message, error) {
+	fromPeer := ctx.PeerStorage.GetInputPeerById(fromChatID)
 	if fromPeer.Zero() {
-		return nil, fmt.Errorf("fromChatId: %d is not a valid peer", fromChatId)
+		return nil, fmt.Errorf("unknown private chat %d", fromChatID)
 	}
 	toPeer, err := GetLogChannelPeer(ctx, ctx.Raw, ctx.PeerStorage)
 	if err != nil {
 		return nil, err
 	}
+	randomID := rand.Int63()
 	update, err := ctx.Raw.MessagesForwardMessages(ctx, &tg.MessagesForwardMessagesRequest{
-		RandomID: []int64{rand.Int63()},
+		RandomID: []int64{randomID},
 		FromPeer: fromPeer,
 		ID:       []int{messageID},
 		ToPeer:   &tg.InputPeerChannel{ChannelID: toPeer.ChannelID, AccessHash: toPeer.AccessHash},
@@ -178,5 +179,29 @@ func ForwardMessages(ctx *ext.Context, fromChatId, toChatId int64, messageID int
 	if err != nil {
 		return nil, err
 	}
-	return update.(*tg.Updates), nil
+	return forwardedMessage(update, toPeer.ChannelID, randomID)
+}
+
+func forwardedMessage(response tg.UpdatesClass, channel, randomID int64) (*tg.Message, error) {
+	batch, ok := response.(interface{ GetUpdates() []tg.UpdateClass })
+	if !ok {
+		return nil, fmt.Errorf("unexpected forward response %T", response)
+	}
+	var id int
+	for _, update := range batch.GetUpdates() {
+		if mapping, ok := update.(*tg.UpdateMessageID); ok && mapping.RandomID == randomID {
+			id = mapping.ID
+			break
+		}
+	}
+	for _, update := range batch.GetUpdates() {
+		if entry, ok := update.(*tg.UpdateNewChannelMessage); ok {
+			if msg, ok := entry.Message.(*tg.Message); ok && msg.ID == id {
+				if peer, ok := msg.PeerID.(*tg.PeerChannel); ok && peer.ChannelID == channel {
+					return msg, nil
+				}
+			}
+		}
+	}
+	return nil, errors.New("Telegram did not return the forwarded log message")
 }

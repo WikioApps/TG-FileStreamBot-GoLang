@@ -3,13 +3,16 @@ package types
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/gotd/td/tg"
 )
 
 type File struct {
+	DCID     int
 	Location tg.InputFileLocationClass
 	FileSize int64
 	FileName string
@@ -41,4 +44,25 @@ func (f *HashableFileStruct) Pack() string {
 		hasher.Write(fieldValue)
 	}
 	return hex.EncodeToString(hasher.Sum(nil))
+}
+
+func (f *File) ContentType() string {
+	if f.MimeType != "" && f.MimeType != "application/octet-stream" {
+		return f.MimeType
+	}
+	switch strings.ToLower(filepath.Ext(f.FileName)) {
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".webm":
+		return "video/webm"
+	case ".mov":
+		return "video/quicktime"
+	case ".ts", ".m2ts":
+		return "video/mp2t"
+	case ".avi":
+		return "video/x-msvideo"
+	}
+	return "application/octet-stream"
 }

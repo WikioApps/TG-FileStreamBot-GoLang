@@ -22,6 +22,9 @@
         "BOT_TOKEN": {
             "description": "Get this value from @BotFather"
         },
+        "ALLOWED_USERS": {
+            "description": "Numeric Telegram user ID allowed to generate links. Use a comma-separated list for multiple admins."
+        },
         "LOG_CHANNEL": {
             "description": "channel ID for the log channel where the bot will forward media messages and store these files"
         },
@@ -35,7 +38,7 @@
             "required": false
         },
         "USE_SESSION_FILE": {
-            "description": "Use session files for worker client(s). This speeds up the worker bot startups. default to false",
+            "description": "Keep bot sessions under the temporary directory. Defaults to true.",
             "required": false
         },
         "USER_SESSION": {

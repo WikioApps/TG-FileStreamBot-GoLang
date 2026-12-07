@@ -1,183 +1,51 @@
 package bot
 
 import (
-	"EverythingSuckz/fsb/config"
-	"context"
-	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
-	"sync/atomic"
-	"time"
 
+	"EverythingSuckz/fsb/config"
 	"github.com/celestix/gotgproto"
-	"github.com/celestix/gotgproto/sessionMaker"
-	"github.com/glebarez/sqlite"
-	"github.com/gotd/td/tg"
 	"go.uber.org/zap"
 )
 
-type Worker struct {
-	ID     int
-	Client *gotgproto.Client
-	Self   *tg.User
-	log    *zap.Logger
-}
+// Published once during startup, before the HTTP server accepts requests.
+var clients []*StreamClient
 
-func (w *Worker) String() string {
-	return fmt.Sprintf("{Worker (%d|@%s)}", w.ID, w.Self.Username)
-}
+func GetAllClients() []*StreamClient { return clients }
 
-type BotWorkers struct {
-	Bots     []*Worker
-	starting int
-	index    int
-	mut      sync.Mutex
-	log      *zap.Logger
-}
-
-var Workers *BotWorkers = &BotWorkers{
-	log:  nil,
-	Bots: make([]*Worker, 0),
-}
-
-func (w *BotWorkers) Init(log *zap.Logger) {
-	w.log = log.Named("Workers")
-}
-
-func (w *BotWorkers) AddDefaultClient(client *gotgproto.Client, self *tg.User) {
-	if w.Bots == nil {
-		w.Bots = make([]*Worker, 0)
-	}
-	w.incStarting()
-	w.Bots = append(w.Bots, &Worker{
-		Client: client,
-		ID:     w.starting,
-		Self:   self,
-		log:    w.log,
-	})
-	w.log.Sugar().Info("Default bot loaded")
-}
-
-func (w *BotWorkers) incStarting() {
-	w.mut.Lock()
-	defer w.mut.Unlock()
-	w.starting++
-}
-
-func (w *BotWorkers) Add(token string) (err error) {
-	w.incStarting()
-	var botID int = w.starting
-	client, err := startWorker(w.log, token, botID)
-	if err != nil {
-		return err
-	}
-	w.log.Sugar().Infof("Bot @%s loaded with ID %d", client.Self.Username, botID)
-	w.Bots = append(w.Bots, &Worker{
-		Client: client,
-		ID:     botID,
-		Self:   client.Self,
-		log:    w.log,
-	})
-	return nil
-}
-
-func GetNextWorker() *Worker {
-	Workers.mut.Lock()
-	defer Workers.mut.Unlock()
-	index := (Workers.index + 1) % len(Workers.Bots)
-	Workers.index = index
-	worker := Workers.Bots[index]
-	Workers.log.Sugar().Debugf("Using worker %d", worker.ID)
-	return worker
-}
-
-func GetAllClients() []*gotgproto.Client {
-	Workers.mut.Lock()
-	defer Workers.mut.Unlock()
-	clients := make([]*gotgproto.Client, 0, len(Workers.Bots))
-	for _, w := range Workers.Bots {
-		if w != nil && w.Client != nil {
-			clients = append(clients, w.Client)
-		}
-	}
-	return clients
-}
-
-func StartWorkers(log *zap.Logger) (*BotWorkers, error) {
-	Workers.Init(log)
-
-	if len(config.ValueOf.MultiTokens) == 0 {
-		Workers.log.Sugar().Info("No worker bot tokens provided, skipping worker initialization")
-		return Workers, nil
-	}
-	Workers.log.Sugar().Info("Starting")
-	if config.ValueOf.UseSessionFile {
-		Workers.log.Sugar().Info("Using session file for workers")
-		newpath := filepath.Join(".", "sessions")
-		if err := os.MkdirAll(newpath, os.ModePerm); err != nil {
-			Workers.log.Error("Failed to create sessions directory", zap.Error(err))
-			return nil, err
-		}
-	}
-
+func StartWorkers(log *zap.Logger, main *gotgproto.Client) {
+	log = log.Named("Workers")
+	tokens := config.ValueOf.MultiTokens
+	helpers := make([]*gotgproto.Client, len(tokens))
+	seen := map[int64]bool{main.Self.ID: true}
 	var wg sync.WaitGroup
-	var successfulStarts int32
-	totalBots := len(config.ValueOf.MultiTokens)
-
-	for i := 0; i < totalBots; i++ {
+	for i, token := range tokens {
+		id, err := botID(token)
+		if err != nil {
+			log.Warn("Invalid helper token", zap.Int("helper", i+1))
+			continue
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
 		wg.Add(1)
-		go func(i int) {
+		go func() {
 			defer wg.Done()
-
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-
-			done := make(chan error, 1)
-			go func() {
-				err := Workers.Add(config.ValueOf.MultiTokens[i])
-				done <- err
-			}()
-
-			select {
-			case err := <-done:
-				if err != nil {
-					Workers.log.Error("Failed to start worker", zap.Int("index", i), zap.Error(err))
-				} else {
-					atomic.AddInt32(&successfulStarts, 1)
-				}
-			case <-ctx.Done():
-				Workers.log.Error("Timed out starting worker", zap.Int("index", i))
+			client, err := startBot(token, true)
+			if err != nil {
+				log.Error("Failed to start helper", zap.Int64("botID", id), zap.Error(err))
+				return
 			}
-		}(i)
+			helpers[i] = client
+		}()
 	}
-
-	wg.Wait() // Wait for all goroutines to finish
-	Workers.log.Sugar().Infof("Successfully started %d/%d bots", successfulStarts, totalBots)
-	return Workers, nil
-}
-
-func startWorker(l *zap.Logger, botToken string, index int) (*gotgproto.Client, error) {
-	log := l.Named("Worker").Sugar()
-	log.Infof("Starting worker with index - %d", index)
-	var sessionType sessionMaker.SessionConstructor
-	if config.ValueOf.UseSessionFile {
-		sessionType = sessionMaker.SqlSession(sqlite.Open(fmt.Sprintf("sessions/worker-%d.session", index)))
-	} else {
-		sessionType = sessionMaker.SimpleSession()
+	wg.Wait()
+	clients = []*StreamClient{{Client: main}}
+	for _, helper := range helpers {
+		if helper != nil {
+			clients = append(clients, &StreamClient{Client: helper})
+		}
 	}
-	client, err := gotgproto.NewClient(
-		int(config.ValueOf.ApiID),
-		config.ValueOf.ApiHash,
-		gotgproto.ClientTypeBot(botToken),
-		&gotgproto.ClientOpts{
-			Session:          sessionType,
-			DisableCopyright: true,
-			Middlewares:      GetFloodMiddleware(log.Desugar()),
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	return client, nil
+	log.Info("Streaming bots ready", zap.Int("total", len(clients)))
 }

@@ -1,348 +1,166 @@
 package stream
 
 import (
-	"EverythingSuckz/fsb/config"
-	"EverythingSuckz/fsb/internal/utils"
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
-
-	"github.com/celestix/gotgproto"
-	"github.com/gotd/td/tg"
-	"go.uber.org/zap"
 )
 
-var streamCounter atomic.Uint64
+const maxBlockSize = 1 << 20
 
-// calculateBlockSize func determines optimal block size based on the range requested.
-// Smaller ranges use smaller blocks to reduce wasted bandwidth during seeks.
-func calculateBlockSize(start, end int64) int64 {
-	size := end - start + 1
-
+func blockSize(fileSize int64) int64 {
 	switch {
-	case size < 512*1024: // < 512KB
-		return 64 * 1024 // 64KB blocks
-	case size < 4*1024*1024: // < 4MB
-		return 256 * 1024 // 256KB blocks
-	case size < 32*1024*1024: // < 32MB
-		return 512 * 1024 // 512KB blocks
+	case fileSize >= 4<<20:
+		return maxBlockSize
+	case fileSize >= 512<<10:
+		return 256 << 10
 	default:
-		return 1024 * 1024 // 1MB blocks by default
+		return 64 << 10
 	}
 }
 
-// StreamPipe reads data from Telegram with concurrent prefetching. implements `io.ReadCloser`.
-// credits: [teldrive](https://github.com/tgdrive/teldrive/blob/1071a6e8b5a4076cacc5a0989ef245fae517d837/internal/reader/tg_reader.go)
-type StreamPipe struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	log    *zap.Logger
-
-	// tg connections
-	clients     []*gotgproto.Client
-	locations   []tg.InputFileLocationClass
-	locMu       sync.RWMutex
-	refreshLoc  func(ctx context.Context, client *gotgproto.Client) (tg.InputFileLocationClass, error)
-	startClient int
-
-	// range stuff
-	start      int64
-	end        int64
-	blockSize  int64
-	totalBytes int64
-
-	// prefetch pipeline
-	blockQueue chan []byte
-
-	// current read state
-	currentBlock []byte
-	blockOffset  int64
-	bytesRead    int64
-
-	// lifecycle
-	closeOnce sync.Once
+// Pool shares both limits across requests, including overlapping HTTP ranges.
+type Pool struct {
+	rpcs    chan struct{}
+	buffers chan struct{}
+	timeout time.Duration
+	retries int
 }
 
-// class function which creates a StreamPipe with default configuration.
-func NewStreamPipe(
-	ctx context.Context,
-	clients []*gotgproto.Client,
-	locations []tg.InputFileLocationClass,
-	refreshLoc func(ctx context.Context, client *gotgproto.Client) (tg.InputFileLocationClass, error),
-	start, end int64,
-	log *zap.Logger,
-) (io.ReadCloser, error) {
-
-	if len(clients) == 0 || len(clients) != len(locations) {
-		return nil, fmt.Errorf("invalid telegram clients/locations configuration")
-	}
-
-	if start > end {
-		return nil, fmt.Errorf("invalid range: start (%d) > end (%d)", start, end)
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-
-	totalBytes := end - start + 1
-	blockSize := calculateBlockSize(start, end)
-	startClient := int(streamCounter.Add(1) % uint64(len(clients)))
-
-	p := &StreamPipe{
-		ctx:         ctx,
-		cancel:      cancel,
-		log:         log.Named("StreamPipe"),
-		clients:     clients,
-		locations:   locations,
-		refreshLoc:  refreshLoc,
-		startClient: startClient,
-		start:       start,
-		end:         end,
-		blockSize:   blockSize,
-		totalBytes:  totalBytes,
-		blockQueue:  make(chan []byte, config.ValueOf.StreamBufferCount),
-	}
-
-	// start prefetching in background
-	go p.prefetch()
-
-	return p, nil
-}
-
-// Read implements io.Reader
-func (p *StreamPipe) Read(buf []byte) (n int, err error) {
-	if p.bytesRead >= p.totalBytes {
-		p.log.Sugar().Debug("EOF (bytesread == contentLength)")
-		return 0, io.EOF
-	}
-
-	// need a new block?
-	if p.blockOffset >= int64(len(p.currentBlock)) {
-		select {
-		case block, ok := <-p.blockQueue:
-			if !ok {
-				if p.bytesRead >= p.totalBytes {
-					return 0, io.EOF
-				}
-				return 0, ErrPipeDrained
-			}
-			p.currentBlock = block
-			p.blockOffset = 0
-		case <-p.ctx.Done():
-			return 0, p.ctx.Err()
-		}
-	}
-
-	// copy available data
-	n = copy(buf, p.currentBlock[p.blockOffset:])
-	p.blockOffset += int64(n)
-	p.bytesRead += int64(n)
-
-	return n, nil
-}
-
-// Close implements io.Closer.
-// it cancels prefetching and releases resources.
-func (p *StreamPipe) Close() error {
-	p.closeOnce.Do(func() {
-		p.cancel()
-	})
-	return nil
-}
-
-// prefetch runs in a goroutine, fetching blocks concurrently and sending to blockQueue.
-func (p *StreamPipe) prefetch() {
-	defer close(p.blockQueue)
-
-	// calc block boundaries
-	alignedStart := p.start - (p.start % p.blockSize)
-	leftTrim := p.start - alignedStart
-	rightTrim := (p.end % p.blockSize) + 1
-	totalBlocks := int((p.end - alignedStart + p.blockSize) / p.blockSize)
-
-	currentBlock := 0
-	offset := alignedStart
-
-	for currentBlock < totalBlocks {
-		// check for cancellation
-		select {
-		case <-p.ctx.Done():
-			return
-		default:
-		}
-
-		// fetch a batch of blocks concurrently
-		batchSize := min(config.ValueOf.StreamConcurrency, totalBlocks-currentBlock)
-		blocks := make([][]byte, batchSize)
-
-		var wg sync.WaitGroup
-		var fetchErr error
-		var errMu sync.Mutex
-
-		for i := range batchSize {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-
-				blockNum := currentBlock + idx
-				blockOffset := offset + int64(idx)*p.blockSize
-
-				data, err := p.downloadBlockWithRetry(blockNum, blockOffset)
-				dataLen := int64(len(data))
-
-				if err != nil {
-					errMu.Lock()
-					if fetchErr == nil {
-						fetchErr = err
-					}
-					errMu.Unlock()
-					return
-				}
-
-				// trim first/last block to exact range
-				if totalBlocks == 1 {
-					if dataLen < rightTrim {
-						rightTrim = dataLen
-					}
-					if leftTrim > dataLen {
-						leftTrim = dataLen
-					}
-					data = data[leftTrim:rightTrim]
-				} else if blockNum == 0 {
-					if leftTrim > dataLen {
-						leftTrim = dataLen
-					}
-					data = data[leftTrim:]
-				} else if blockNum == totalBlocks-1 {
-					if dataLen > rightTrim {
-						data = data[:rightTrim]
-					}
-				}
-
-				blocks[idx] = data
-			}(i)
-		}
-
-		wg.Wait()
-
-		// handle errors
-		// ignore context cancellation cuz it's expected on disconnect
-		if fetchErr != nil {
-			if p.ctx.Err() == nil {
-				p.log.Error("block download failed", zap.Error(fetchErr))
-			}
-			return
-		}
-
-		// send blocks to queue in order
-		for _, block := range blocks {
-			if block == nil {
-				// a fetch failure that wasn't captured, should not happen but just in case.
-				p.log.Error("unexpected nil block in batch, aborting prefetch")
-				return
-			}
-			select {
-			case p.blockQueue <- block:
-			case <-p.ctx.Done():
-				return
-			}
-		}
-
-		currentBlock += batchSize
-		offset += p.blockSize * int64(batchSize)
+func NewPool(concurrency, window int, timeout time.Duration, retries int) *Pool {
+	return &Pool{
+		rpcs: make(chan struct{}, concurrency), buffers: make(chan struct{}, window),
+		timeout: timeout, retries: retries,
 	}
 }
 
-// downloadBlockWithRetry fetches a block with exponential backoff retry across available clients.
-func (p *StreamPipe) downloadBlockWithRetry(blockNum int, offset int64) ([]byte, error) {
+type block struct {
+	data []byte
+	err  error
+}
+
+func (p *Pool) download(ctx context.Context, file *File, first int, offset, limit, left, right int64) block {
 	var lastErr error
-
-	// TODO: make configurable later
-	backoff := 100 * time.Millisecond   // initial backoff = 100ms
-	const maxBackoff = 15 * time.Second // max backoff = 15s
-
-	for attempt := 0; attempt < config.ValueOf.StreamMaxRetries; attempt++ {
-		// check context before each attempt
-		if p.ctx.Err() != nil {
-			return nil, p.ctx.Err()
+	// Allow one additional reference-renewal turn per bot if they all expire together.
+	renewals := len(file.sources)
+	skipped := 0
+	for attempt, failures := 0, 0; failures <= p.retries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return block{err: err}
 		}
-
-		clientIdx := (p.startClient + blockNum + attempt) % len(p.clients)
-		client := p.clients[clientIdx]
-
-		p.locMu.RLock()
-		location := p.locations[clientIdx]
-		p.locMu.RUnlock()
-
-		ctx, cancel := context.WithTimeout(p.ctx, time.Duration(config.ValueOf.StreamTimeoutSec)*time.Second)
-		data, err := utils.TimeFuncWithResult(p.log, "downloadBlock", func() ([]byte, error) {
-			return p.downloadBlock(ctx, client, location, offset)
-		})
+		source := file.sources[(first+attempt)%len(file.sources)]
+		if !source.available() {
+			skipped++
+			if skipped == len(file.sources) {
+				return block{err: errors.New("no available Telegram source")}
+			}
+			continue
+		}
+		skipped = 0
+		rpcCtx, cancel := context.WithTimeout(ctx, p.timeout)
+		data, err := source.fetch(rpcCtx, file.Info.ID, file.Info.FileSize, offset, limit)
 		cancel()
-
 		if err == nil {
-			return data, nil
+			if int64(len(data)) >= right && int64(len(data)) <= limit {
+				return block{data: data[left:right]}
+			}
+			err = io.ErrUnexpectedEOF
 		}
-
 		lastErr = err
-
-		// if file reference expired, refresh this worker's location immediately
-		if strings.Contains(err.Error(), "FILE_REFERENCE_EXPIRED") && p.refreshLoc != nil && p.ctx.Err() == nil {
-			rCtx, rCancel := context.WithTimeout(p.ctx, 10*time.Second)
-			newLoc, rErr := p.refreshLoc(rCtx, client)
-			rCancel()
-			if rErr == nil && newLoc != nil {
-				p.locMu.Lock()
-				p.locations[clientIdx] = newLoc
-				p.locMu.Unlock()
-			}
-		}
-
-		// don't retry on context cancellation
-		if p.ctx.Err() != nil {
-			return nil, p.ctx.Err()
-		}
-
-		// exponential backoff
-		select {
-		case <-time.After(backoff):
-			backoff *= 2
-			// making sure backoff doesn't grow indefinitely in case of persistent failures
-			if backoff > maxBackoff {
-				backoff = maxBackoff
-			}
-		case <-p.ctx.Done():
-			return nil, p.ctx.Err()
+		if expired(err) && renewals > 0 {
+			renewals--
+		} else {
+			failures++
 		}
 	}
-
-	return nil, fmt.Errorf("%w: %v", ErrMaxRetriesExceeded, lastErr)
+	return block{err: fmt.Errorf("download at offset %d: %w", offset, lastErr)}
 }
 
-// downloadBlock fetches a single block from Telegram.
-func (p *StreamPipe) downloadBlock(ctx context.Context, client *gotgproto.Client, location tg.InputFileLocationClass, offset int64) ([]byte, error) {
-	p.log.Sugar().Debugf("Downloading block at offset %d (block size: %d)", offset, p.blockSize)
-	res, err := client.API().UploadGetFile(ctx, &tg.UploadGetFileRequest{
-		Offset:   offset,
-		Limit:    int(p.blockSize),
-		Location: location,
-	})
+type reader struct {
+	*io.PipeReader
+	cancel context.CancelFunc
+	done   chan struct{}
+}
 
-	if err != nil {
-		return nil, err
+func (r *reader) Close() error {
+	r.cancel()
+	err := r.PipeReader.Close()
+	<-r.done
+	return err
+}
+
+func acquire(ctx context.Context, sem chan struct{}) bool {
+	if ctx.Err() != nil {
+		return false
 	}
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
-	switch result := res.(type) {
-	case *tg.UploadFile:
-		return result.Bytes, nil
-	case *tg.UploadFileCDNRedirect:
-		// handle CDN redirect if needed (not implemented here, but could be added)
-		// https://core.telegram.org/cdn
-		return nil, fmt.Errorf("CDN redirect not supported in this implementation (redirect to DC %d)", result.DCID)
-	default:
-		return nil, fmt.Errorf("unexpected response type: %T", res)
+func (p *Pool) Open(ctx context.Context, file *File, start, end int64) (io.ReadCloser, error) {
+	if len(file.sources) == 0 || start < 0 || end < start || end >= file.Info.FileSize {
+		return nil, fmt.Errorf("invalid stream range or missing sources")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	pr, pw := io.Pipe()
+	r := &reader{pr, cancel, make(chan struct{})}
+	ordered := make(chan chan block, cap(p.buffers))
+	go p.schedule(ctx, file, blockSize(file.Info.FileSize), start, end, ordered)
+	go func() {
+		defer close(r.done)
+		defer cancel()
+		var err error
+		for slot := range ordered {
+			result := <-slot
+			if err == nil {
+				err = result.err
+				if err == nil {
+					_, err = pw.Write(result.data)
+				}
+				if err != nil {
+					cancel()
+				}
+			}
+			// The buffer permit covers in-flight, reordered and partially consumed blocks.
+			<-p.buffers
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		pw.CloseWithError(err)
+	}()
+	return r, nil
+}
+
+func (p *Pool) schedule(ctx context.Context, file *File, limit, start, end int64, ordered chan<- chan block) {
+	defer close(ordered)
+	aligned := start - start%limit
+	lastBlock := (end - aligned) / limit
+	for n := int64(0); n <= lastBlock; n++ {
+		if !acquire(ctx, p.buffers) {
+			return
+		}
+		if !acquire(ctx, p.rpcs) {
+			<-p.buffers
+			return
+		}
+		offset := aligned + n*limit
+		left := max(int64(0), start-offset)
+		right := min(limit, end-offset+1)
+		first := (file.first + int(n%int64(len(file.sources)))) % len(file.sources)
+		slot := make(chan block, 1)
+		// Each published slot owns a buffer permit, so it always fits in ordered.
+		ordered <- slot
+		go func() {
+			result := p.download(ctx, file, first, offset, limit, left, right)
+			<-p.rpcs
+			slot <- result
+		}()
 	}
 }

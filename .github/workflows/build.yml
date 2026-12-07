@@ -1,33 +1,74 @@
-name: Build Precompiled Binary
+name: Verify and release Deplexo binaries
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: deplexo-latest
+  cancel-in-progress: false
 
 jobs:
-  build:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
-
-      - name: Compile stripped Linux binaries
+          go-version: '1.25'
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Stream 4 GiB with a read-only root and a 128 MiB memory limit
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o fsb-linux-amd64 ./cmd/fsb
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o fsb-linux-arm64 ./cmd/fsb
+          CGO_ENABLED=0 go test -c -ldflags="-s -w" -o "$RUNNER_TEMP/fsb.test" ./internal/routes
+          docker run --rm --read-only --memory=128m --memory-swap=128m \
+            --tmpfs /tmp:rw,nosuid,nodev,size=8m --user 65534:65534 -w / \
+            -e GOMEMLIMIT=90MiB -e GOGC=50 -e FSB_TEST_4G=1 \
+            -v "$RUNNER_TEMP/fsb.test:/fsb.test:ro" alpine:3.22 \
+            sh -ec '/fsb.test -test.run "^TestDeplexoStream4GiB$" -test.v
+              peak=$(cat /sys/fs/cgroup/memory.peak || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes)
+              echo "Peak container memory: $peak bytes"
+              test "$peak" -lt $((120 * 1024 * 1024))'
 
-      - name: Publish to latest release
-        uses: softprops/action-gh-release@v2
+  release:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
         with:
-          tag_name: latest
-          name: Latest Build
-          files: |
-            fsb-linux-amd64
-            fsb-linux-arm64
+          go-version: '1.25'
+      - name: Build both static Linux binaries
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+        run: |
+          for arch in amd64 arm64; do
+            GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "fsb-linux-$arch" ./cmd/fsb
+            file "fsb-linux-$arch" | grep 'statically linked'
+          done
+          sha256sum fsb-linux-amd64 fsb-linux-arm64 > fsb-checksums.txt
+          echo "$(sh scripts/release-inputs.sh)  source" >> fsb-checksums.txt
+      - name: Publish verified assets and advance latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest --target "$GITHUB_SHA" --title "Latest Build" --notes "Static Linux binaries."
+          fi
+          gh release upload latest fsb-linux-amd64 fsb-linux-arm64 --clobber
+          gh release upload latest fsb-checksums.txt --clobber
+          git tag -f latest "$GITHUB_SHA"
+          git push --force origin refs/tags/latest
+      - name: Smoke-test the release Dockerfile
+        run: |
+          docker build -t fsb:verified .
+          docker run --rm --read-only --tmpfs /tmp --memory=128m fsb:verified /usr/local/bin/fsb --version

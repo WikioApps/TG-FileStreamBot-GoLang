@@ -6,7 +6,6 @@ import (
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
-	"gopkg.in/natefinch/lumberjack.v2"
 )
 
 var Logger *zap.Logger
@@ -24,18 +23,6 @@ func InitLogger(debugMode bool) {
 	consoleConfig.EncodeTime = customTimeEncoder
 	consoleEncoder := zapcore.NewConsoleEncoder(consoleConfig)
 
-	fileEncoderConfig := zap.NewProductionEncoderConfig()
-	fileEncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
-	fileEncoder := zapcore.NewJSONEncoder(fileEncoderConfig)
-
-	fileWriter := zapcore.AddSync(&lumberjack.Logger{
-		Filename:   "logs/app.log",
-		MaxSize:    10,
-		MaxBackups: 3,
-		MaxAge:     7,
-		Compress:   true,
-	})
-
 	var consoleLevel zapcore.Level
 	if debugMode {
 		consoleLevel = zapcore.DebugLevel
@@ -43,10 +30,7 @@ func InitLogger(debugMode bool) {
 		consoleLevel = zapcore.InfoLevel
 	}
 
-	core := zapcore.NewTee(
-		zapcore.NewCore(consoleEncoder, zapcore.AddSync(os.Stdout), consoleLevel),
-		zapcore.NewCore(fileEncoder, fileWriter, zapcore.DebugLevel),
-	)
+	core := zapcore.NewCore(consoleEncoder, zapcore.Lock(os.Stdout), consoleLevel)
 
 	Logger = zap.New(core, zap.AddStacktrace(zapcore.FatalLevel))
 }

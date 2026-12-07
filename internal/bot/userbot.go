@@ -30,6 +30,7 @@ func StartUserBot(l *zap.Logger) {
 		gotgproto.ClientTypePhone(""),
 		&gotgproto.ClientOpts{
 			Session:          sessionMaker.PyrogramSession(config.ValueOf.UserSession),
+			InMemory:         true,
 			DisableCopyright: true,
 		},
 	)
@@ -82,7 +83,7 @@ func (u *UserBotStruct) AddBotsAsAdmins() error {
 			currentAdmins = append(currentAdmins, user.UserID)
 		}
 	}
-	for _, bot := range Workers.Bots {
+	for _, bot := range GetAllClients() {
 		isAdmin := false
 		for _, admin := range currentAdmins {
 			if admin == bot.Self.ID {
