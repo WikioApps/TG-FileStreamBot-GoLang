@@ -242,3 +242,124 @@ func TestFirstByteDoesNotWaitForSlowHelper(t *testing.T) {
 	cancel()
 	<-slow.ready
 }
+
+func TestPrimingCachesOnlyCompleteMatchingBytes(t *testing.T) {
+	const size = 4 * maxBlockSize
+	pool := NewPool(1, 2, time.Second, 1)
+	var reads atomic.Int32
+	file := prepare(t, 1, size, func(_ context.Context, _ int, r *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+		reads.Add(1)
+		return &tg.UploadFile{Bytes: bytes.Repeat([]byte{'t'}, r.Limit)}, nil
+	})
+	// Simulate the main bot receiving the forwarded file before any HTTP GET.
+	prime := func(data []byte) {
+		t.Helper()
+		pool.Prime(t.Context(), file.Info, func(_ context.Context, _ int, r *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+			if r.Location != file.Info.Location || r.Offset != 0 || r.Limit != maxBlockSize {
+				t.Errorf("unexpected prime %d/%d", r.Offset, r.Limit)
+			}
+			return &tg.UploadFile{Bytes: data}, nil
+		})
+		// A one-RPC pool gives the permit back when the background read ends.
+		pool.rpcs <- struct{}{}
+		<-pool.rpcs
+	}
+	key := probeKey{file.Info.ID, size, 0, file.Info.DCID}
+	prime([]byte{1})
+	if pool.probes.get(0, key) != nil {
+		t.Fatal("cached a partial block")
+	}
+	prime(bytes.Repeat([]byte{'h'}, maxBlockSize))
+	for _, check := range []struct {
+		offset int64
+		want   string
+		reads  int32
+	}{
+		{0, "hh", 0}, {511, "hh", 0}, {size - 2, "tt", 1}, {size - 7, "tt", 1}, {maxBlockSize, "tt", 2},
+	} {
+		var out bytes.Buffer
+		if err := pool.WriteRange(t.Context(), &out, file, check.offset, check.offset+1); err != nil || out.String() != check.want || reads.Load() != check.reads {
+			t.Fatalf("offset %d: %q, %v, %d reads", check.offset, out.String(), err, reads.Load())
+		}
+	}
+	// A different immutable Telegram document of identical length must miss.
+	file.Info.ID++
+	file.Info.Location.(*tg.InputDocumentFileLocation).ID++
+	var out bytes.Buffer
+	if err := pool.WriteRange(t.Context(), &out, file, 0, 1); err != nil || out.String() != "tt" || reads.Load() != 3 {
+		t.Fatalf("different document got %q, %v; %d reads", out.String(), err, reads.Load())
+	}
+}
+
+func TestPausedBotsRotateOrWait(t *testing.T) {
+	for _, allPaused := range []bool{false, true} {
+		var until time.Time
+		var calls atomic.Int32
+		file := prepare(t, 2, 4*maxBlockSize, func(_ context.Context, bot int, _ *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+			if calls.Add(1) == 1 {
+				until = time.Now().Add(35 * time.Millisecond)
+			}
+			if (bot == 0 || allPaused) && time.Now().Before(until) {
+				return nil, &types.DownloadPause{Until: until}
+			}
+			return &tg.UploadFile{Bytes: []byte{'x'}}, nil
+		})
+		file.first = 0
+		p := NewPool(1, 1, time.Second, 0)
+		var out bytes.Buffer
+		if err := p.WriteRange(t.Context(), &out, file, 0, 0); err != nil || out.String() != "x" {
+			t.Fatalf("all paused %t: %v, %q", allPaused, err, out.String())
+		}
+		if !allPaused && calls.Load() != 2 {
+			t.Errorf("expected immediate failover, got %d calls", calls.Load())
+		}
+		if allPaused && time.Now().Before(until) {
+			t.Error("did not observe Telegram's wait")
+		}
+	}
+}
+
+type shortWriter struct{}
+
+func (shortWriter) Write([]byte) (int, error) { return 0, nil }
+
+func TestDirectWriterFailureReleasesWindow(t *testing.T) {
+	f := prepare(t, 4, 12*maxBlockSize, func(_ context.Context, _ int, r *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+		return &tg.UploadFile{Bytes: make([]byte, r.Limit)}, nil
+	})
+	p := NewPool(4, 8, time.Second, 1)
+	if err := p.WriteRange(t.Context(), shortWriter{}, f, 0, f.Info.FileSize-1); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write: %v", err)
+	}
+	if len(p.buffers) != 0 || len(p.rpcs) != 0 {
+		t.Fatal("writer failure leaked a permit")
+	}
+}
+
+func TestPausedFirstResponderYieldsToPendingHelper(t *testing.T) {
+	paused := make(chan struct{})
+	var once sync.Once
+	until := time.Now().Add(time.Hour)
+	first := NewSource(fakeRPC(func(context.Context, *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+		once.Do(func() { close(paused) })
+		return nil, &types.DownloadPause{Until: until}
+	}).get, func(context.Context) (*types.File, error) { return testMeta(0, 1, 4*maxBlockSize), nil })
+	helper := NewSource(fakeRPC(func(context.Context, *tg.UploadGetFileRequest) (tg.UploadFileClass, error) {
+		return &tg.UploadFile{Bytes: []byte{'y'}}, nil
+	}).get, func(ctx context.Context) (*types.File, error) {
+		select {
+		case <-paused:
+			return testMeta(1, 1, 4*maxBlockSize), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	file, err := Resolve(t.Context(), []*Source{first, helper}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := NewPool(1, 1, time.Second, 0).WriteRange(t.Context(), &out, file, 0, 0); err != nil || out.String() != "y" {
+		t.Fatalf("pending helper: %q, %v", out.String(), err)
+	}
+}

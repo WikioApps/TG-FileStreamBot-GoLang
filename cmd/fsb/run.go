@@ -1,18 +1,19 @@
 package main
 
 import (
-	"EverythingSuckz/fsb/config"
-	"EverythingSuckz/fsb/internal/bot"
-	"EverythingSuckz/fsb/internal/routes"
-	"EverythingSuckz/fsb/internal/types"
-	"EverythingSuckz/fsb/internal/utils"
 	"fmt"
 	"net/http"
 	"time"
 
-	"github.com/spf13/cobra"
-
+	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/bot"
+	"EverythingSuckz/fsb/internal/commands"
+	"EverythingSuckz/fsb/internal/routes"
+	"EverythingSuckz/fsb/internal/stream"
+	"EverythingSuckz/fsb/internal/types"
+	"EverythingSuckz/fsb/internal/utils"
 	"github.com/gin-gonic/gin"
+	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 )
 
@@ -34,13 +35,31 @@ func runApp(cmd *cobra.Command, args []string) {
 	log := utils.Logger
 	mainLogger := log.Named("Main")
 	mainLogger.Info("Starting server")
-	router := getRouter(log)
+	cfg := config.ValueOf
+	timeout := time.Duration(cfg.StreamTimeoutSec) * time.Second
+	pool := stream.NewPool(cfg.StreamConcurrency, cfg.StreamBufferCount, timeout, cfg.StreamMaxRetries)
+	router := getRouter(log, pool)
 
 	mainBot, err := bot.StartClient(log)
 	if err != nil {
 		log.Sugar().Fatalf("Failed to start main bot: %v", err)
 	}
+	ready := make(chan struct{})
+	botCtx := mainBot.CreateContext()
+	commands.Load(log, mainBot.Dispatcher, func(file *types.File) {
+		select {
+		case <-ready:
+		default:
+			return
+		}
+		clients := bot.GetAllClients()
+		pool.Prime(botCtx, file, clients[0].GetFile)
+		for _, helper := range clients[1:] {
+			helper.WarmMedia(botCtx, file.DCID, timeout)
+		}
+	})
 	bot.StartWorkers(log, mainBot)
+	close(ready)
 	bot.StartUserBot(log)
 	mainLogger.Info("Server started", zap.Int("port", config.ValueOf.Port))
 	mainLogger.Info("File Stream Bot", zap.String("version", versionString))
@@ -51,7 +70,7 @@ func runApp(cmd *cobra.Command, args []string) {
 	}
 }
 
-func getRouter(log *zap.Logger) *gin.Engine {
+func getRouter(log *zap.Logger, pool *stream.Pool) *gin.Engine {
 	if config.ValueOf.Dev {
 		gin.SetMode(gin.DebugMode)
 	} else {
@@ -67,6 +86,6 @@ func getRouter(log *zap.Logger) *gin.Engine {
 			Version: versionString,
 		})
 	})
-	routes.Load(log, router)
+	routes.Load(log, router, pool)
 	return router
 }

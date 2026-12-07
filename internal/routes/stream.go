@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"strconv"
@@ -20,16 +19,16 @@ import (
 	"go.uber.org/zap"
 )
 
-func (e *allRoutes) LoadHome(r *Route) {
+func Load(log *zap.Logger, r *gin.Engine, pool *stream.Pool) {
 	c := config.ValueOf
 	timeout := time.Duration(c.StreamTimeoutSec) * time.Second
-	pool := stream.NewPool(c.StreamConcurrency, c.StreamBufferCount, timeout, c.StreamMaxRetries)
-	log := e.log.Named("Stream")
+	log = log.Named("Stream")
 	handler := streamHandler(pool, c.StreamBufferCount, log, func(ctx context.Context, id int) (*stream.File, error) {
 		return streamSources(ctx, bot.GetAllClients(), id, timeout, log)
 	})
-	r.Engine.GET("/stream/:messageID", handler)
-	r.Engine.HEAD("/stream/:messageID", handler)
+	r.GET("/stream/:messageID", handler)
+	r.HEAD("/stream/:messageID", handler)
+	r.OPTIONS("/stream/:messageID", handler)
 }
 
 func streamSources(ctx context.Context, clients []*bot.StreamClient, id int, timeout time.Duration, log *zap.Logger) (*stream.File, error) {
@@ -50,6 +49,15 @@ func streamHandler(pool *stream.Pool, maxRequests int, log *zap.Logger, resolve 
 	active := make(chan struct{}, maxRequests)
 	return func(c *gin.Context) {
 		w, r := c.Writer, c.Request
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Length, Content-Range, Content-Disposition")
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Range")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		id, err := strconv.Atoi(c.Param("messageID"))
@@ -105,16 +113,16 @@ func streamHandler(pool *stream.Pool, maxRequests int, log *zap.Logger, resolve 
 			return
 		}
 
-		reader, err := pool.Open(ctx, resolved, start, end)
-		if err != nil {
-			log.Error("Cannot open stream", zap.Error(err))
-			http.Error(w, "cannot open stream", http.StatusInternalServerError)
-			return
-		}
-		defer reader.Close()
 		w.WriteHeader(status)
-		if _, err := io.CopyN(w, reader, length); err != nil && ctx.Err() == nil && !utils.IsClientDisconnectError(err) {
+		if err := pool.WriteRange(ctx, w, resolved, start, end); err != nil && ctx.Err() == nil && !utils.IsClientDisconnectError(err) {
 			log.Error("Incomplete HTTP stream", zap.Int("messageID", id), zap.Error(err))
+			if !w.Written() {
+				w.Header().Del("Content-Length")
+				w.Header().Del("Content-Range")
+				w.Header().Del("Content-Disposition")
+				w.Header().Del("Content-Type")
+				http.Error(w, "Telegram could not deliver the first block", http.StatusBadGateway)
+			}
 		}
 	}
 }

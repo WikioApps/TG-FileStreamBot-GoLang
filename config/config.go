@@ -55,7 +55,7 @@ type config struct {
 	// stream specific config
 	StreamConcurrency int `envconfig:"STREAM_CONCURRENCY" default:"4"`
 	StreamBufferCount int `envconfig:"STREAM_BUFFER_COUNT" default:"8"`
-	StreamTimeoutSec  int `envconfig:"STREAM_TIMEOUT_SEC" default:"30"`
+	StreamTimeoutSec  int `envconfig:"STREAM_TIMEOUT_SEC" default:"15"`
 	StreamMaxRetries  int `envconfig:"STREAM_MAX_RETRIES" default:"3"`
 }
 
@@ -236,8 +236,8 @@ func Load(log *zap.Logger, cmd *cobra.Command) {
 	ValueOf.StreamConcurrency = min(ValueOf.StreamConcurrency, 4)
 	ValueOf.StreamBufferCount = min(ValueOf.StreamBufferCount, 8)
 	if ValueOf.StreamTimeoutSec <= 0 {
-		log.Sugar().Info("STREAM_TIMEOUT_SEC must be greater than 0, defaulting to 30 seconds")
-		ValueOf.StreamTimeoutSec = 30
+		log.Sugar().Info("STREAM_TIMEOUT_SEC must be greater than 0, defaulting to 15 seconds")
+		ValueOf.StreamTimeoutSec = 15
 	}
 	if ValueOf.StreamMaxRetries < 0 {
 		log.Sugar().Info("STREAM_MAX_RETRIES must be non-negative, defaulting to 3")

@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"EverythingSuckz/fsb/config"
-	"EverythingSuckz/fsb/internal/commands"
 	"github.com/celestix/gotgproto"
 	"github.com/celestix/gotgproto/sessionMaker"
 	"github.com/glebarez/sqlite"
@@ -84,7 +83,6 @@ func StartClient(log *zap.Logger) (*gotgproto.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	commands.Load(log, client.Dispatcher)
 	log.Info("Client started", zap.String("username", client.Self.Username))
 	return client, nil
 }

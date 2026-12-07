@@ -47,7 +47,7 @@ func (f *HashableFileStruct) Pack() string {
 }
 
 func (f *File) ContentType() string {
-	if f.MimeType != "" && f.MimeType != "application/octet-stream" {
+	if f.MimeType != "" && f.MimeType != "application/octet-stream" && f.MimeType != "binary/octet-stream" {
 		return f.MimeType
 	}
 	switch strings.ToLower(filepath.Ext(f.FileName)) {
@@ -63,6 +63,22 @@ func (f *File) ContentType() string {
 		return "video/mp2t"
 	case ".avi":
 		return "video/x-msvideo"
+	case ".mpg", ".mpeg":
+		return "video/mpeg"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a", ".m4b":
+		return "audio/mp4"
+	case ".aac":
+		return "audio/aac"
+	case ".flac":
+		return "audio/flac"
+	case ".ogg", ".oga", ".opus":
+		return "audio/ogg"
+	case ".wav":
+		return "audio/wav"
+	case ".pdf":
+		return "application/pdf"
 	}
 	return "application/octet-stream"
 }

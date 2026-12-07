@@ -41,10 +41,10 @@ func StartWorkers(log *zap.Logger, main *gotgproto.Client) {
 		}()
 	}
 	wg.Wait()
-	clients = []*StreamClient{{Client: main}}
+	clients = []*StreamClient{newStreamClient(main)}
 	for _, helper := range helpers {
 		if helper != nil {
-			clients = append(clients, &StreamClient{Client: helper})
+			clients = append(clients, newStreamClient(helper))
 		}
 	}
 	log.Info("Streaming bots ready", zap.Int("total", len(clients)))

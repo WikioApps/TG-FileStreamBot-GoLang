@@ -66,7 +66,7 @@ func (b *mediaRPC) Invoke(_ context.Context, input bin.Encoder, output bin.Decod
 	return output.Decode(&wire)
 }
 
-func testServer(t *testing.T, size int64) (string, []*mediaRPC) {
+func testServer(t testing.TB, size int64) (string, []*mediaRPC) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	previous := config.ValueOf.HashLength
@@ -91,6 +91,7 @@ func testServer(t *testing.T, size int64) (string, []*mediaRPC) {
 	h := streamHandler(pool, 8, zap.NewNop(), resolve)
 	r.GET("/stream/:messageID", h)
 	r.HEAD("/stream/:messageID", h)
+	r.OPTIONS("/stream/:messageID", h)
 	server := httptest.NewServer(r)
 	t.Cleanup(server.Close)
 	hash := utils.GetShortHash(utils.FileHash(&types.File{ID: 42, FileName: "sample.mp4", FileSize: size, MimeType: "application/octet-stream"}))
@@ -139,6 +140,49 @@ func TestPlayerRequests(t *testing.T) {
 		if tt.status == 206 && (len(body) != tt.body || res.ContentLength != int64(tt.body) || res.Header.Get("Content-Disposition") != "attachment; filename=sample.mp4") {
 			t.Fatalf("%s: %x, %v", tt.header, body, res.Header)
 		}
+	}
+}
+
+func TestWebPlayerPreflightAndCachedRangeAuthorization(t *testing.T) {
+	url, bots := testServer(t, 4*fixtureBlock)
+	req, _ := http.NewRequest(http.MethodOptions, url, nil)
+	req.Header.Set("Origin", "https://web.stremio.com")
+	req.Header.Set("Access-Control-Request-Headers", "Range")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 204 || res.Header.Get("Access-Control-Allow-Origin") != "*" || res.Header.Get("Access-Control-Allow-Headers") != "Range" {
+		t.Fatalf("preflight %d %v", res.StatusCode, res.Header)
+	}
+	for _, b := range bots {
+		if b.lookups.Load() != 0 {
+			t.Fatal("preflight contacted Telegram")
+		}
+	}
+	for _, tc := range []struct {
+		link   string
+		status int
+	}{{url, 206}, {url + "invalid", 400}, {url, 206}} {
+		req, _ = http.NewRequest(http.MethodGet, tc.link, nil)
+		req.Header.Set("Range", "bytes=0-1")
+		res, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != tc.status || tc.status == 206 && !bytes.Equal(body, []byte{0, 0}) {
+			t.Fatalf("cached probe: %d %q %v", res.StatusCode, body, err)
+		}
+	}
+	var calls int64
+	for _, b := range bots {
+		calls += b.calls.Load()
+	}
+	if calls != 1 {
+		t.Fatalf("repeated probe made %d media RPCs", calls)
 	}
 }
 
@@ -192,4 +236,54 @@ func TestDeplexoStream4GiB(t *testing.T) {
 		}
 	}
 	t.Log("Verified", strconv.FormatInt(offset, 10), "ordered HTTP bytes with four bot accounts and midstream reference renewal")
+}
+
+func BenchmarkMediaHTTP(b *testing.B) {
+	const size = int64(32) << 20
+	for _, tc := range []struct {
+		name   string
+		ranges []string
+		length int64
+	}{
+		{"PlayerProbes", []string{"bytes=0-1", "bytes=-65536", "bytes=0-65535"}, 2 + 2*65536},
+		{"SequentialDDL", []string{""}, size},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			url, bots := testServer(b, size)
+			b.SetBytes(tc.length)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var total int64
+				for _, value := range tc.ranges {
+					req, err := http.NewRequestWithContext(b.Context(), http.MethodGet, url+"&d=true", nil)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if value != "" {
+						req.Header.Set("Range", value)
+					}
+					res, err := http.DefaultClient.Do(req)
+					if err != nil {
+						b.Fatal(err)
+					}
+					n, err := io.Copy(io.Discard, res.Body)
+					res.Body.Close()
+					if err != nil {
+						b.Fatal(err)
+					}
+					total += n
+				}
+				if total != tc.length {
+					b.Fatalf("received %d bytes, want %d", total, tc.length)
+				}
+			}
+			b.StopTimer()
+			var calls int64
+			for _, bot := range bots {
+				calls += bot.calls.Load()
+			}
+			b.ReportMetric(float64(calls)/float64(b.N), "mediaRPC/op")
+		})
+	}
 }

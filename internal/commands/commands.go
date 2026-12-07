@@ -1,10 +1,10 @@
 package commands
 
 import (
-	"reflect"
 	"slices"
 
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/types"
 	"github.com/celestix/gotgproto/dispatcher"
 	"github.com/celestix/gotgproto/ext"
 	"github.com/gotd/td/tg"
@@ -12,17 +12,14 @@ import (
 )
 
 type command struct {
-	log *zap.Logger
+	log    *zap.Logger
+	onFile func(*types.File)
 }
 
-func Load(log *zap.Logger, dispatcher dispatcher.Dispatcher) {
-	log = log.Named("commands")
-	defer log.Info("Initialized all command handlers")
-	Type := reflect.TypeOf(&command{log})
-	Value := reflect.ValueOf(&command{log})
-	for i := 0; i < Type.NumMethod(); i++ {
-		Type.Method(i).Func.Call([]reflect.Value{Value, reflect.ValueOf(dispatcher)})
-	}
+func Load(log *zap.Logger, dispatcher dispatcher.Dispatcher, onFile func(*types.File)) {
+	cmd := command{log: log.Named("commands"), onFile: onFile}
+	cmd.LoadStart(dispatcher)
+	cmd.LoadStream(dispatcher)
 }
 
 func authorizedSender(ctx *ext.Context, u *ext.Update) (int64, bool) {

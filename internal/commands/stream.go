@@ -16,10 +16,10 @@ import (
 )
 
 func (m *command) LoadStream(dispatcher dispatcher.Dispatcher) {
-	log := m.log.Named("start")
+	log := m.log.Named("stream")
 	defer log.Sugar().Info("Loaded")
 	dispatcher.AddHandler(
-		handlers.NewMessage(nil, sendLink),
+		handlers.NewMessage(nil, m.sendLink),
 	)
 }
 
@@ -39,7 +39,7 @@ func supportedMediaFilter(m *types.Message) (bool, error) {
 	}
 }
 
-func sendLink(ctx *ext.Context, u *ext.Update) error {
+func (m *command) sendLink(ctx *ext.Context, u *ext.Update) error {
 	chatID, ok := authorizedSender(ctx, u)
 	if !ok {
 		return dispatcher.EndGroups
@@ -63,6 +63,7 @@ func sendLink(ctx *ext.Context, u *ext.Update) error {
 		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
 		return dispatcher.EndGroups
 	}
+	m.onFile(file)
 	hash := utils.GetShortHash(utils.FileHash(file))
 	link := fmt.Sprintf("%s/stream/%d?hash=%s", strings.TrimRight(config.ValueOf.Host, "/"), msg.ID, hash)
 	text := styling.Code(link)
@@ -81,21 +82,11 @@ func sendLink(ctx *ext.Context, u *ext.Update) error {
 			URL:  link,
 		})
 	}
-	markup := &tg.ReplyInlineMarkup{
-		Rows: []tg.KeyboardButtonRow{row},
+	opts := &ext.ReplyOpts{NoWebpage: true, ReplyToMessageId: u.EffectiveMessage.ID}
+	if !strings.Contains(link, "http://localhost") {
+		opts.Markup = &tg.ReplyInlineMarkup{Rows: []tg.KeyboardButtonRow{row}}
 	}
-	if strings.Contains(link, "http://localhost") {
-		_, err = ctx.Reply(u, ext.ReplyTextStyledText(text), &ext.ReplyOpts{
-			NoWebpage:        false,
-			ReplyToMessageId: u.EffectiveMessage.ID,
-		})
-	} else {
-		_, err = ctx.Reply(u, ext.ReplyTextStyledText(text), &ext.ReplyOpts{
-			Markup:           markup,
-			NoWebpage:        false,
-			ReplyToMessageId: u.EffectiveMessage.ID,
-		})
-	}
+	_, err = ctx.Reply(u, ext.ReplyTextStyledText(text), opts)
 	if err != nil {
 		utils.Logger.Sugar().Error(err)
 		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)

@@ -33,6 +33,30 @@ type File struct {
 	Info    *types.File
 	sources []*Source
 	first   int
+
+	lookupMu sync.Mutex
+	pending  int
+	changed  chan struct{}
+}
+
+// A paused bot may resolve first. Wake every affected block when another
+// bot joins instead of sleeping through a healthy helper's arrival.
+func (f *File) lookupFinished() {
+	f.lookupMu.Lock()
+	defer f.lookupMu.Unlock()
+	close(f.changed)
+	f.pending--
+	if f.pending == 0 {
+		f.changed = nil
+	} else {
+		f.changed = make(chan struct{})
+	}
+}
+
+func (f *File) nextLookup() <-chan struct{} {
+	f.lookupMu.Lock()
+	defer f.lookupMu.Unlock()
+	return f.changed
 }
 
 // Start every bot's metadata RPC in parallel. Playback can start with the first
@@ -42,6 +66,7 @@ func Resolve(ctx context.Context, sources []*Source, timeout time.Duration) (*Fi
 		i    int
 		file *types.File
 	}
+	resolved := &File{sources: sources, pending: len(sources), changed: make(chan struct{})}
 	done := make(chan lookup, len(sources))
 	for i, source := range sources {
 		go func() {
@@ -53,6 +78,7 @@ func Resolve(ctx context.Context, sources []*Source, timeout time.Duration) (*Fi
 			}
 			source.file, source.initErr = file, err
 			close(source.ready)
+			resolved.lookupFinished()
 			if err != nil {
 				file = nil
 			}
@@ -63,7 +89,8 @@ func Resolve(ctx context.Context, sources []*Source, timeout time.Duration) (*Fi
 		select {
 		case r := <-done:
 			if r.file != nil {
-				return &File{Info: r.file, sources: sources, first: r.i}, nil
+				resolved.Info, resolved.first = r.file, r.i
+				return resolved, nil
 			}
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -78,6 +105,19 @@ func (s *Source) available() bool {
 		return s.initErr == nil
 	default:
 		return false
+	}
+}
+
+func (s *Source) awaitReady(ctx context.Context, grace time.Duration) {
+	select {
+	case <-s.ready:
+		return
+	default:
+	}
+	select {
+	case <-s.ready:
+	case <-ctx.Done():
+	case <-time.After(grace):
 	}
 }
 
