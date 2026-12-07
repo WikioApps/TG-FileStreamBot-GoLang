@@ -5,6 +5,7 @@ import (
 	"EverythingSuckz/fsb/internal/stream"
 	"EverythingSuckz/fsb/internal/types"
 	"EverythingSuckz/fsb/internal/utils"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -166,7 +167,15 @@ func getStreamRoute(ctx *gin.Context) {
 			locations = []tg.InputFileLocationClass{file.Location}
 		}
 
-		pipe, err := stream.NewStreamPipe(ctx, clients, locations, start, end, log)
+		refreshLocation := func(rCtx context.Context, cl *gotgproto.Client) (tg.InputFileLocationClass, error) {
+			f, err := utils.FileFromMessage(rCtx, cl, messageID)
+			if err != nil {
+				return nil, err
+			}
+			return f.Location, nil
+		}
+
+		pipe, err := stream.NewStreamPipe(ctx, clients, locations, refreshLocation, start, end, log)
 		if err != nil {
 			log.Error("Failed to create stream pipe", zap.Error(err))
 			return
