@@ -1,6 +1,6 @@
 # Telegram File Stream
 
-Send a file to the bot in a private chat. It returns a file card with **Play** or **Preview**, **Download**, and **Copy link**. Only the Telegram users listed in `ALLOWED_USERS` can create links. Anyone with a link can open it.
+Send a file to the bot in a private chat. It replies with a file card. Tap **Play** for video or audio, **Preview** for images or PDFs, or **Download** to save a file. Separate copy buttons give you the link for your player and the direct link for your download manager. Only the Telegram users listed in `ALLOWED_USERS` can create links. Anyone with a link can open it.
 
 ## In Telegram
 
@@ -15,7 +15,7 @@ Send a file to the bot in a private chat. It returns a file card with **Play** o
 | `/ping` | Measure a round trip from the service to Telegram. |
 | `/about` | Check the running version and access rules. |
 
-The bot registers the Telegram command menu in each authorized private chat. Commands and navigation buttons update one control message. Each submitted file gets its own shareable card. Its Menu button opens your controls and keeps the file links available. Restarting clears the recent list. The original file cards and URLs continue to work while the log-channel message and public host remain available.
+Every slash command gets a new reply in your private chat, including repeated commands and commands selected from Telegram’s command menu. Buttons navigate within the reply you tap. A file card’s **Menu** and **Recent files** buttons open a separate reply so its playback and download links stay within reach. Restarting clears the recent list. Original file cards and URLs continue to work while the log-channel message and public host remain available.
 
 ## Configure
 

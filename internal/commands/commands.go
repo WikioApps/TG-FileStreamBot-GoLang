@@ -17,7 +17,6 @@ var errPanelGone = errors.New("menu message no longer editable")
 
 type adminChat struct {
 	mu            sync.Mutex
-	menuID        int
 	registered    bool
 	registerAfter time.Time
 	recent        []fileLink // newest first, scalar fields only
@@ -66,9 +65,8 @@ func (m *command) handleMessage(ctx context.Context, in incoming) error {
 	}
 	s := m.chats[in.from]
 	if s == nil {
-		if name == "start" {
-			_, err := m.api.send(ctx, in.chat, in.id, page{HTML: "<h2>Private bot</h2><p>Only the configured admins can create links. You can open any file link an admin shares with you.</p>"})
-			return err
+		if name != "" && !in.media {
+			return m.api.reply(ctx, in.chat, in.id, page{HTML: "<h2>Private bot</h2><p>You can open any file link an admin shares with you. File submissions and bot controls are for admins.</p>"})
 		}
 		return nil
 	}
@@ -92,8 +90,7 @@ func (m *command) handleMessage(ctx context.Context, in incoming) error {
 		}
 		return m.handleFile(ctx, s, in.chat, in.id, source, in.media)
 	}
-	p := m.screen(ctx, s, name)
-	return m.showMenu(ctx, s, in.chat, p)
+	return m.api.reply(ctx, in.chat, in.id, m.screen(ctx, s, name))
 }
 
 func (m *command) handleFile(ctx context.Context, s *adminChat, chat int64, requestID, sourceID int, newUpload bool) error {
@@ -107,13 +104,10 @@ func (m *command) handleFile(ctx context.Context, s *adminChat, chat int64, requ
 			s.recent = slices.Delete(s.recent, i, i+1)
 			break
 		}
-		if f.cardID == 0 {
-			return m.sendCard(ctx, s, chat, requestID, f)
-		}
-		if newUpload {
+		if newUpload && f.delivered {
 			return nil
 		}
-		return m.showMenu(ctx, s, chat, filePage(f, true))
+		return m.sendCard(ctx, s, chat, requestID, f)
 	}
 	f, err := m.publish(ctx, chat, sourceID, knownID)
 	// Keep the channel ID even if the metadata RPC fails. A retry can finish
@@ -127,35 +121,20 @@ func (m *command) handleFile(ctx context.Context, s *adminChat, chat int64, requ
 	}
 	if err != nil {
 		m.log.Warn("File link creation failed", zap.Int("sourceMessage", sourceID), zap.Error(err))
-		return m.showMenu(ctx, s, chat, notice("Couldn’t create this link", "Check that the main bot can post in the storage channel and the file allows forwarding. Then reply /link to the file to try again."))
+		return m.api.reply(ctx, chat, requestID, notice("Couldn’t create this link", "Check that the main bot can post in the storage channel and the file allows forwarding. Then reply /link to the file to try again."))
 	}
 	return m.sendCard(ctx, s, chat, requestID, f)
 }
 
 func (m *command) sendCard(ctx context.Context, s *adminChat, chat int64, replyTo int, f fileLink) error {
-	id, err := m.api.send(ctx, chat, replyTo, filePage(f, false))
+	err := m.api.reply(ctx, chat, replyTo, filePage(f, false))
 	if err == nil {
 		for i := range s.recent {
 			if s.recent[i].logID == f.logID {
-				s.recent[i].cardID = id
+				s.recent[i].delivered = true
 				break
 			}
 		}
-	}
-	return err
-}
-
-func (m *command) showMenu(ctx context.Context, s *adminChat, chat int64, p page) error {
-	if s.menuID != 0 {
-		err := m.api.edit(ctx, chat, s.menuID, p)
-		if !errors.Is(err, errPanelGone) {
-			return err
-		}
-		s.menuID = 0
-	}
-	id, err := m.api.send(ctx, chat, 0, p)
-	if err == nil {
-		s.menuID = id
 	}
 	return err
 }
@@ -172,24 +151,27 @@ func (m *command) handleClick(ctx context.Context, q click) error {
 	if !q.private || q.chat != q.from || s == nil || q.messageID <= 0 || !strings.HasPrefix(q.data, "fsb:") {
 		return m.api.answer(ctx, q.query, "This menu is available in the admin’s private chat.")
 	}
+	name := strings.TrimPrefix(q.data, "fsb:")
+	feedback := ""
+	if target, refresh := strings.CutPrefix(name, "refresh/"); refresh {
+		name, feedback = target, "Checking…"
+	}
 	// Clear the client's progress indicator before a latency probe or file lookup.
-	if err := m.api.answer(ctx, q.query, ""); err != nil {
+	if err := m.api.answer(ctx, q.query, feedback); err != nil {
 		m.log.Debug("Callback acknowledgement failed", zap.Error(err))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	name := strings.TrimPrefix(q.data, "fsb:")
-	// A durable file card can open the admin panel, including after a restart.
+	// A file card keeps its playback and download buttons even after a restart.
 	if target, ok := strings.CutPrefix(name, "open/"); ok {
-		return m.showMenu(ctx, s, q.chat, m.screen(ctx, s, target))
+		return m.api.reply(ctx, q.chat, q.messageID, m.screen(ctx, s, target))
 	}
-	if s.menuID != 0 && s.menuID != q.messageID {
-		// Old keyboards can survive a restart. Update the clicked message in
-		// place while keeping subsequent slash commands on the latest panel.
-		return m.api.edit(ctx, q.chat, q.messageID, m.screen(ctx, s, name))
+	p := m.screen(ctx, s, name)
+	err := m.api.edit(ctx, q.chat, q.messageID, p)
+	if errors.Is(err, errPanelGone) {
+		return m.api.reply(ctx, q.chat, q.messageID, p)
 	}
-	s.menuID = q.messageID
-	return m.showMenu(ctx, s, q.chat, m.screen(ctx, s, name))
+	return err
 }
 
 func (m *command) screen(ctx context.Context, s *adminChat, name string) page {

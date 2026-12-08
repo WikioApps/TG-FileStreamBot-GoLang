@@ -105,16 +105,16 @@ type messageID struct {
 	ID int `json:"message_id"`
 }
 
-func (a *botAPI) send(ctx context.Context, chat int64, replyTo int, p page) (int, error) {
-	args := map[string]any{"chat_id": chat, "rich_message": p}
-	if replyTo != 0 {
-		args["reply_parameters"] = map[string]any{"message_id": replyTo, "allow_sending_without_reply": true}
+func (a *botAPI) reply(ctx context.Context, chat int64, replyTo int, p page) error {
+	args := map[string]any{
+		"chat_id": chat, "rich_message": p,
+		"reply_parameters": map[string]any{"message_id": replyTo, "allow_sending_without_reply": true},
 	}
 	out, err := call[messageID](ctx, a, "sendRichMessage", args)
 	if err == nil && out.ID <= 0 {
-		err = errors.New("Telegram did not return a message ID")
+		return errors.New("Telegram did not return a message ID")
 	}
-	return out.ID, err
+	return err
 }
 
 func (a *botAPI) edit(ctx context.Context, chat int64, id int, p page) error {

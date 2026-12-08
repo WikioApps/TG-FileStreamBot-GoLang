@@ -9,7 +9,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const versionString = "3.3.1"
+const versionString = "3.3.2"
 
 var rootCmd = &cobra.Command{
 	Use:               "fsb [command]",

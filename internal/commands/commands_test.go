@@ -24,6 +24,7 @@ type fakeTelegram struct {
 	last                     page
 	pageIDs                  []int
 	replyID                  int
+	toast                    string
 	forwards, reads, primes  int
 	editFailure, sendFailure string
 	failRead                 bool
@@ -45,12 +46,14 @@ func fixture(t *testing.T) (*command, *fakeTelegram) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		method := strings.TrimPrefix(r.URL.Path, "/bot-test/")
 		var req struct {
-			Chat     int64 `json:"chat_id"`
-			ID       int   `json:"message_id"`
-			FromChat int64 `json:"from_chat_id"`
-			Rich     page  `json:"rich_message"`
+			Chat     int64  `json:"chat_id"`
+			ID       int    `json:"message_id"`
+			FromChat int64  `json:"from_chat_id"`
+			Text     string `json:"text"`
+			Rich     page   `json:"rich_message"`
 			Reply    struct {
-				ID int `json:"message_id"`
+				ID           int  `json:"message_id"`
+				AllowMissing bool `json:"allow_sending_without_reply"`
 			} `json:"reply_parameters"`
 			Commands []struct{ Command string }
 			Scope    struct {
@@ -90,6 +93,9 @@ func fixture(t *testing.T) (*command, *fakeTelegram) {
 			}
 			id := req.ID
 			if method == "sendRichMessage" {
+				if req.Reply.ID <= 0 || !req.Reply.AllowMissing {
+					t.Error("reply must reference the originating message and allow a deleted parent")
+				}
 				f.next++
 				id = f.next
 				f.replyID = req.Reply.ID
@@ -105,7 +111,9 @@ func fixture(t *testing.T) (*command, *fakeTelegram) {
 			result = messageID{ID: 600 + f.forwards}
 		case "getMe":
 			result = map[string]any{"id": 99, "is_bot": true}
-		case "setChatMenuButton", "answerCallbackQuery":
+		case "answerCallbackQuery":
+			f.toast = req.Text
+		case "setChatMenuButton":
 		default:
 			t.Errorf("unexpected API method %s", method)
 		}
@@ -136,12 +144,15 @@ func dispatch(t *testing.T, m *command, msg *chatMessage) {
 	}
 }
 
-func TestEveryCommandAndCallbackUsesOneMenu(t *testing.T) {
+func TestEverySlashCommandGetsAFreshReply(t *testing.T) {
 	m, f := fixture(t)
 	for i, c := range menuCommands {
-		dispatch(t, m, message(41, i+1, "/"+c.name+"@ExampleBot"))
-		if f.pageIDs[i] != 101 {
-			t.Fatalf("/%s created another menu", c.name)
+		for j, suffix := range []string{"", "@ExampleBot"} {
+			id := 2*i + j + 1
+			dispatch(t, m, message(41, id, "/"+c.name+suffix))
+			if len(f.pageIDs) != id || f.pageIDs[id-1] != 100+id || f.replyID != id {
+				t.Fatalf("/%s message %d: reply to %d, visible messages %v", c.name, id, f.replyID, f.pageIDs)
+			}
 		}
 		if c.name == "help" {
 			for _, command := range menuCommands {
@@ -154,26 +165,41 @@ func TestEveryCommandAndCallbackUsesOneMenu(t *testing.T) {
 	if len(f.registered) != len(menuCommands) {
 		t.Fatalf("wrong registered menu: %v", f.registered)
 	}
+	dispatch(t, m, message(41, 20, "/unknown"))
+	if f.replyID != 20 || !strings.Contains(f.last.HTML, "Unknown command") {
+		t.Fatal("missing reply for unknown command")
+	}
+}
+
+func TestButtonsEditTheTappedReplyAndRecoverDeletedMessages(t *testing.T) {
+	m, f := fixture(t)
+	dispatch(t, m, message(41, 1, "/start"))
+	dispatch(t, m, message(41, 2, "/help"))
+	tapped := f.pageIDs[0]
+	q := click{from: 41, chat: 41, messageID: tapped, query: "q", data: "fsb:ping", private: true}
 	before := len(f.methods)
-	if err := m.handleClick(t.Context(), click{from: 41, chat: 41, messageID: 101, query: "q", data: "fsb:ping", private: true}); err != nil {
+	if err := m.handleClick(t.Context(), q); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(f.methods[before:], []string{"answerCallbackQuery", "getMe", "editMessageText"}) || !strings.Contains(f.last.HTML, " ms</b>") {
+	if !reflect.DeepEqual(f.methods[before:], []string{"answerCallbackQuery", "getMe", "editMessageText"}) || f.pageIDs[2] != tapped || !strings.Contains(f.last.HTML, " ms</b>") {
 		t.Fatalf("ping flow %v %q", f.methods[before:], f.last.HTML)
 	}
-	dispatch(t, m, message(41, 18, "/unknown"))
-	if !strings.Contains(f.last.HTML, "Unknown command") {
-		t.Fatal(f.last)
-	}
+	q.data = "fsb:refresh/bots"
 	f.editFailure = "Bad Request: message is not modified"
-	dispatch(t, m, message(41, 19, "/unknown"))
-	if m.chats[41].menuID != 101 {
-		t.Fatal("duplicated unchanged panel")
+	before = len(f.methods)
+	if err := m.handleClick(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.methods[before:], []string{"answerCallbackQuery", "editMessageText"}) || f.toast == "" {
+		t.Fatal("refresh should acknowledge the tap and edit just once")
 	}
 	f.editFailure = "Bad Request: message to edit not found"
-	dispatch(t, m, message(41, 20, "/start"))
-	if m.chats[41].menuID != 102 {
-		t.Fatal("deleted menu not recovered")
+	before = len(f.methods)
+	if err := m.handleClick(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.methods[before:], []string{"answerCallbackQuery", "editMessageText", "sendRichMessage"}) || f.replyID != tapped || !strings.Contains(f.last.HTML, "Streaming accounts") {
+		t.Fatal("deleted reply was not replaced with the requested view")
 	}
 }
 
@@ -189,9 +215,13 @@ func TestAdminOnlyPrivateInputAndCallbacks(t *testing.T) {
 	if len(f.methods) != 0 {
 		t.Fatal(f.methods)
 	}
-	dispatch(t, m, message(42, 13, "/start"))
-	if !strings.Contains(f.last.HTML, "Private bot") {
-		t.Fatal(f.last)
+	for i, text := range []string{"/start", "/help", "/ping", "/link"} {
+		request := message(42, 13+i, text)
+		request.Reply = file
+		dispatch(t, m, request)
+		if f.replyID != request.ID || !strings.Contains(f.last.HTML, "Private bot") || strings.Contains(f.last.HTML, "tg-button") {
+			t.Fatal("expected a private-access reply without admin controls")
+		}
 	}
 	for _, q := range []click{
 		{from: 42, chat: 42, messageID: 10, private: true}, {from: 41, chat: 55, messageID: 10, private: true}, {from: 41, chat: 41, messageID: 10, private: false},
@@ -202,7 +232,7 @@ func TestAdminOnlyPrivateInputAndCallbacks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if f.forwards != 0 || f.reads != 0 || f.primes != 0 || len(f.registered) != 0 || len(f.pageIDs) != 1 {
+	if f.forwards != 0 || f.reads != 0 || f.primes != 0 || len(f.registered) != 0 || len(f.pageIDs) != 4 {
 		t.Fatal("restricted operation reached Telegram")
 	}
 }
@@ -213,7 +243,7 @@ func TestFileCardForwardRecoveryAndRecentHistory(t *testing.T) {
 	msg.Video = new(struct{})
 	f.failRead = true
 	dispatch(t, m, msg)
-	if f.forwards != 1 || !strings.Contains(f.last.HTML, "Couldn’t create") {
+	if f.forwards != 1 || f.replyID != msg.ID || !strings.Contains(f.last.HTML, "Couldn’t create") {
 		t.Fatal(f.methods)
 	}
 	f.failRead = false
@@ -224,8 +254,10 @@ func TestFileCardForwardRecoveryAndRecentHistory(t *testing.T) {
 		t.Fatalf("%v %s", f.methods, f.last.HTML)
 	}
 	cardID := f.pageIDs[len(f.pageIDs)-1]
-	if cardID == m.chats[41].menuID {
-		t.Fatal("file overwrote menu")
+	request.ID = 9
+	dispatch(t, m, request)
+	if f.replyID != 9 || f.pageIDs[len(f.pageIDs)-1] == cardID || f.forwards != 1 || f.reads != 2 {
+		t.Fatal("repeat /link must reply to the new command using the existing file")
 	}
 	before := len(f.pageIDs)
 	dispatch(t, m, msg)
@@ -236,10 +268,11 @@ func TestFileCardForwardRecoveryAndRecentHistory(t *testing.T) {
 	if !strings.Contains(f.last.HTML, "fsb:file/601") {
 		t.Fatal(f.last)
 	}
-	if err := m.handleClick(t.Context(), click{from: 41, chat: 41, messageID: m.chats[41].menuID, query: "q", data: "fsb:file/601", private: true}); err != nil {
+	recentID := f.pageIDs[len(f.pageIDs)-1]
+	if err := m.handleClick(t.Context(), click{from: 41, chat: 41, messageID: recentID, query: "q", data: "fsb:file/601", private: true}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(f.last.HTML, "/stream/601?hash=") || f.pageIDs[len(f.pageIDs)-1] == cardID {
+	if !strings.Contains(f.last.HTML, "/stream/601?hash=") || f.pageIDs[len(f.pageIDs)-1] != recentID {
 		t.Fatal(f.last)
 	}
 	dispatch(t, m, message(55, 8, "/recent"))
@@ -260,7 +293,7 @@ func TestFileCardForwardRecoveryAndRecentHistory(t *testing.T) {
 }
 
 func TestPollingDecodesUpdatesAndAdvancesOffset(t *testing.T) {
-	m, _ := fixture(t)
+	m, f := fixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	turn, ready := 0, 0
@@ -280,9 +313,12 @@ func TestPollingDecodesUpdatesAndAdvancesOffset(t *testing.T) {
 			if args.Offset != 0 || args.Timeout != 0 {
 				t.Error("initial poll is not immediate")
 			}
-			fmt.Fprint(w, `{"ok":true,"result":[{"update_id":91,"message":{"message_id":4,"from":{"id":41},"chat":{"id":41,"type":"private"},"text":"/start"}},{"update_id":92,"callback_query":{"id":"q","data":"fsb:help","from":{"id":41},"message":{"message_id":101,"chat":{"id":41,"type":"private"}}}}]}`)
+			fmt.Fprint(w, `{"ok":true,"result":[
+				{"update_id":91,"message":{"message_id":4,"from":{"id":41},"chat":{"id":41,"type":"private"},"text":"/start"}},
+				{"update_id":92,"message":{"message_id":5,"from":{"id":41},"chat":{"id":41,"type":"private"},"text":"/start"}},
+				{"update_id":93,"callback_query":{"id":"q","data":"fsb:help","from":{"id":41},"message":{"message_id":101,"chat":{"id":41,"type":"private"}}}}]}`)
 		} else {
-			if args.Offset != 93 || args.Timeout != 25 {
+			if args.Offset != 94 || args.Timeout != 25 {
 				t.Errorf("invalid next poll %+v", args)
 			}
 			cancel()
@@ -290,8 +326,8 @@ func TestPollingDecodesUpdatesAndAdvancesOffset(t *testing.T) {
 	}))
 	defer server.Close()
 	m.poll(ctx, &botAPI{client: server.Client(), base: server.URL + "/"}, func() { ready++ })
-	if ready != 1 || m.chats[41].menuID != 101 {
-		t.Fatalf("ready=%d, menu=%d", ready, m.chats[41].menuID)
+	if ready != 1 || !reflect.DeepEqual(f.pageIDs, []int{101, 102, 101}) || f.replyID != 5 {
+		t.Fatalf("ready=%d, message IDs=%v, reply to=%d", ready, f.pageIDs, f.replyID)
 	}
 }
 
@@ -306,20 +342,21 @@ func TestFileCardRetryAndNavigation(t *testing.T) {
 	retry := message(41, 8, "/link")
 	retry.Reply = file
 	dispatch(t, m, retry)
-	card := m.chats[41].recent[0]
-	if card.cardID == 0 || api.forwards != 1 || !strings.Contains(api.last.HTML, "fsb:open/start") {
+	cardID := api.pageIDs[len(api.pageIDs)-1]
+	if !m.chats[41].recent[0].delivered || api.forwards != 1 || !strings.Contains(api.last.HTML, "fsb:open/start") {
 		t.Fatal("retry lost the original forward or file card")
 	}
-	if err := m.handleClick(t.Context(), click{from: 41, chat: 41, messageID: card.cardID, private: true, query: "q", data: "fsb:open/start"}); err != nil {
+	m.chats[41] = new(adminChat) // An older file card still works after a process restart.
+	if err := m.handleClick(t.Context(), click{from: 41, chat: 41, messageID: cardID, private: true, query: "q", data: "fsb:open/start"}); err != nil {
 		t.Fatal(err)
 	}
-	menu := m.chats[41].menuID
-	if menu == 0 || menu == card.cardID || !strings.Contains(api.last.HTML, "File Stream") {
+	menu := api.pageIDs[len(api.pageIDs)-1]
+	if menu == cardID || api.replyID != cardID || !strings.Contains(api.last.HTML, "File Stream") {
 		t.Fatal("file card was overwritten by a menu")
 	}
 	dispatch(t, m, message(41, 9, "/help"))
-	if api.pageIDs[len(api.pageIDs)-1] != menu {
-		t.Fatal("navigation failed to reuse the menu")
+	if api.pageIDs[len(api.pageIDs)-1] == menu || api.replyID != 9 {
+		t.Fatal("/help did not get a fresh reply")
 	}
 }
 
@@ -343,5 +380,24 @@ func TestMenuReadsCurrentHelperStatus(t *testing.T) {
 	dispatch(t, m, message(41, 4, "/status"))
 	if !strings.Contains(api.last.HTML, "2 of 2 online") {
 		t.Fatal(api.last)
+	}
+}
+
+func TestFileCardOffersTheRightLinksForEachAction(t *testing.T) {
+	const base = "https://files.example/stream/7?hash=abc123"
+	for _, tc := range []struct{ mime, label string }{
+		{"video/mp4", "Copy play link"}, {"audio/ogg", "Copy play link"},
+		{"application/pdf", "Copy preview link"}, {"application/zip", "Copy file link"},
+	} {
+		card := filePage(fileLink{name: "sample", mime: tc.mime, url: base}, false).HTML
+		if !strings.Contains(card, `type="copy_text" text="`+base+`">`+tc.label) ||
+			!strings.Contains(card, `type="copy_text" text="`+base+`&amp;d=true">Copy download link`) {
+			t.Fatalf("wrong copy actions for %s: %s", tc.mime, card)
+		}
+	}
+	url := base + strings.Repeat("x", 256-len(base))
+	card := filePage(fileLink{name: "long URL", mime: "video/mp4", url: url}, false).HTML
+	if strings.Count(card, `type="copy_text"`) != 1 || !strings.Contains(card, "<code>"+url+"&amp;d=true</code>") {
+		t.Fatal("a download URL over Telegram’s copy-button limit must remain available as text")
 	}
 }
